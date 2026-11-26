@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "source": {
+    "url": "https://www.kaggle.com/competitions/llm-classification-finetuning",
+    "path": "Datasets/human_preference/raw/train.csv",
+    "sha256": "0692154aaf20fc6649090c3f49b6b5dd1e693a765ecb5f0856ae0da5946f5be2",
+    "count": 57477
+  },
+  "seed": 42,
+  "ordering": "archived 5000 training rows unchanged, followed by eligible new rows shuffled with random.Random(seed) from source CSV order",
+  "nested_budgets": "take the first N rows of train_pool.jsonl for any N from 1 through train_pool.count",
+  "exclusion_protocol": "exclude any validation or holdout row ID or normalized question group_id from the existing task parser",
+  "preserved_train_prefix": {
+    "path": "Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/frozen/train.jsonl",
+    "sha256": "7fbb46c0440ddc82430c1637f3987abcf4a7f981e4f93008b702f47310ae9107",
+    "count": 5000,
+    "unique_questions": 4862,
+    "label_counts": {
+      "A": 1737,
+      "B": 1718,
+      "C": 1545
+    }
+  },
+  "evaluation_splits": {
+    "val": {
+      "path": "Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/frozen/val.jsonl",
+      "sha256": "199a010859149fb9986ab08ec2f042bd199ac137bf9d24c4be1a3ce0ab0f1cb0",
+      "count": 512,
+      "unique_questions": 502,
+      "label_counts": {
+        "A": 187,
+        "B": 189,
+        "C": 136
+      }
+    },
+    "holdout": {
+      "path": "Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/frozen/holdout_labels.jsonl",
+      "sha256": "d7e8fa3040de927b0019db12dba4f3fc6aff2e82f5b597a0867ac37705ff020a",
+      "count": 2048,
+      "unique_questions": 2036,
+      "label_counts": {
+        "A": 716,
+        "B": 707,
+        "C": 625
+      }
+    }
+  },
+  "excluded_unique_ids": 2560,
+  "excluded_unique_question_groups": 2538,
+  "excluded_source_rows": 3466,
+  "appended_new_rows": 49011,
+  "train_pool": {
+    "path": "train_pool.jsonl",
+    "count": 54011,
+    "sha256": "48bb325bc2b083f90152c54e1c96119b22fb1dadd5faff84e2db5eb24b422318",
+    "unique_questions": 48674,
+    "label_counts": {
+      "A": 18886,
+      "B": 18492,
+      "C": 16633
+    }
+  },
+  "verification": {
+    "source_records_match_archives": true,
+    "prefix_order_and_bytes_preserved": true,
+    "duplicate_train_ids": 0,
+    "evaluation_id_overlap": 0,
+    "evaluation_question_group_overlap": 0,
+    "all_eligible_source_rows_included": true
+  }
+}

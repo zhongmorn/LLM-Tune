@@ -1,0 +1,37 @@
+{
+  "model": {
+    "repository": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "source": "https://huggingface.co/Qwen/Qwen3-8B/tree/b968826d9c46dd6066d109eabc6255188de91218",
+    "download_mirror": "https://modelscope.cn/models/Qwen/Qwen3-8B",
+    "shards_sha256": {
+      "model-00001-of-00005.safetensors": "31d6a825ae35f11fb85b195b4c42c146c051e446433125a215336abdf95cbf5f",
+      "model-00002-of-00005.safetensors": "5991236cea6fe21f3d43cab0f0e84448734fbbe0789816202989f2ddc9d18282",
+      "model-00003-of-00005.safetensors": "c5185c4794be2d8a9784d5753c9922db38df478ce11f9ed0b415b7304d896836",
+      "model-00004-of-00005.safetensors": "b5ee7de71fbf17db3d5704e0c8f2bc7d005ca9e1d7ca2aeb19827b0cfcaa917a",
+      "model-00005-of-00005.safetensors": "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff"
+    }
+  },
+  "parent_adapter_sha256": "35616a670958748d6caa8ed132fcd59d76800ef25053a4c29d57a30122eab1cd",
+  "train_context": 1024,
+  "evaluation_context": 1536,
+  "train_rows": 1280,
+  "truncated_train_rows": 270,
+  "seed": 20261122,
+  "batch": 16,
+  "microbatch": 4,
+  "eval_batch": 12,
+  "learning_rate": 1e-05,
+  "updates": 80,
+  "reward_loss": {
+    "ce_fraction": 0.6,
+    "beta": 1.0,
+    "entropy": 1.0,
+    "reward": "log(q[class])"
+  },
+  "policy_rows_sha256": "940fcb03ba78b376f7efe2dfc55b171cbc5765dee656d22bced8efe7e105bd9b",
+  "rewards_sha256": "a7e64d8a37828cc39abb4e0587fc6a8e0fe8fea564202ccc187d71adc0c40cfd",
+  "selection": "512-row validation Log Loss, with the previously fitted ensemble held fixed",
+  "published_checkpoint": "checkpoint-80",
+  "published_adapter_sha256": "45e7e18b51054fe7a19d65045ec1850f42667ce1b768ae54f5f1c69690fb8f5b"
+}

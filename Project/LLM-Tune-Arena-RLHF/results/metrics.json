@@ -1,0 +1,92 @@
+{
+  "release": "arena-rlhf-v1",
+  "source": "../experiments/LLM-Tune-Arena-RLHF.ipynb",
+  "contexts": {
+    "4b": 1024,
+    "8b": 1536
+  },
+  "validation": {
+    "structural": {
+      "count": 512,
+      "log_loss": 1.0134353743596614,
+      "accuracy": 0.501953125,
+      "tie_recall": 0.22794117647058823,
+      "mean_tie_probability": 0.3088989530567604,
+      "tie_binary_log_loss": 0.5746365699759931,
+      "conditional_winner_log_loss": 0.5975132655437186,
+      "non_tie_winner_accuracy": 0.6941489361702128
+    },
+    "4b": {
+      "count": 512,
+      "log_loss": 0.9127977016060036,
+      "accuracy": 0.546875,
+      "tie_recall": 0.3014705882352941,
+      "mean_tie_probability": 0.30926360202406344,
+      "tie_binary_log_loss": 0.5437714963140383,
+      "conditional_winner_log_loss": 0.5025037689082079,
+      "non_tie_winner_accuracy": 0.7473404255319149
+    },
+    "8b-single": {
+      "count": 512,
+      "log_loss": 0.8895163658376544,
+      "accuracy": 0.576171875,
+      "tie_recall": 0.3602941176470588,
+      "mean_tie_probability": 0.30990096496686875,
+      "tie_binary_log_loss": 0.5389621583660307,
+      "conditional_winner_log_loss": 0.4773504101741258,
+      "non_tie_winner_accuracy": 0.7579787234042553
+    },
+    "8b-dual": {
+      "count": 512,
+      "log_loss": 0.8809298137911061,
+      "accuracy": 0.58203125,
+      "tie_recall": 0.34558823529411764,
+      "mean_tie_probability": 0.3095454236392522,
+      "tie_binary_log_loss": 0.5397578655031136,
+      "conditional_winner_log_loss": 0.46457456788152174,
+      "non_tie_winner_accuracy": 0.7898936170212766
+    }
+  },
+  "development": {
+    "structural": {
+      "count": 2048,
+      "log_loss": 1.013934874594789,
+      "accuracy": 0.5078125,
+      "tie_recall": 0.3024,
+      "mean_tie_probability": 0.31122965671105884,
+      "tie_binary_log_loss": 0.5935594681352144,
+      "conditional_winner_log_loss": 0.605009720610828,
+      "non_tie_winner_accuracy": 0.6718200983836964
+    },
+    "4b": {
+      "count": 2048,
+      "log_loss": 0.9449731748393195,
+      "accuracy": 0.5537109375,
+      "tie_recall": 0.3728,
+      "mean_tie_probability": 0.31493376997574407,
+      "tie_binary_log_loss": 0.5680757169966228,
+      "conditional_winner_log_loss": 0.5424356947729043,
+      "non_tie_winner_accuracy": 0.7203092059030218
+    },
+    "8b-single": {
+      "count": 2048,
+      "log_loss": 0.9264648582228261,
+      "accuracy": 0.56982421875,
+      "tie_recall": 0.3728,
+      "mean_tie_probability": 0.31625614434505595,
+      "tie_binary_log_loss": 0.5629651461905403,
+      "conditional_winner_log_loss": 0.5231534857639645,
+      "non_tie_winner_accuracy": 0.7315530569219958
+    },
+    "8b-dual": {
+      "count": 2048,
+      "log_loss": 0.92082132542837,
+      "accuracy": 0.57421875,
+      "tie_recall": 0.3808,
+      "mean_tie_probability": 0.3165737590301808,
+      "tie_binary_log_loss": 0.5584305478823373,
+      "conditional_winner_log_loss": 0.5215574929123509,
+      "non_tie_winner_accuracy": 0.7301475755446241
+    }
+  }
+}

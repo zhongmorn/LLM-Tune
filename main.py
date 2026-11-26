@@ -1,5 +1,6 @@
 """LLM-Tune 的模型、数据和训练入口。"""
 from argparse import ArgumentParser, Namespace
+from contextlib import ExitStack
 import gc
 import hashlib
 from importlib import import_module
@@ -11,8 +12,8 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 
-from step1_LLM import prepare
-from step1_LLM.evaluate import adapter_hashes, json_hash
+from LLM import prepare
+from LLM.evaluate import adapter_hashes, json_hash
 
 
 MODEL = "Qwen3-0.6B"  # 也可选 DeepSeek-R1-1.5B、Gemma-3-1B-IT
@@ -23,12 +24,12 @@ EVAL_SEED = 42
 EVAL_MAX_NEW_TOKENS = 128
 
 ROOT = Path(__file__).resolve().parent
-SFT_SOURCE = ROOT / "step2_SFT"
-RL_SOURCE = ROOT / "step3_Tune/RL"
+SFT_SOURCE = ROOT / "Tune/SL/SFT"
+RL_SOURCE = ROOT / "Tune/RL"
 TRAINERS = {
-    "GRPO": "step3_Tune.RL.GRPO.train",
-    "PPO": "step3_Tune.RL.PPO.train",
-    "DPO": "step3_Tune.RL.DPO.train",
+    "GRPO": "Tune.RL.GRPO.train",
+    "PPO": "Tune.RL.PPO.train",
+    "DPO": "Tune.RL.DPO.train",
 }
 MODEL_ALIASES = {"Qwen3": "Qwen3-0.6B", "DeepSeek": "DeepSeek-R1-1.5B", "Gemma": "Gemma-3-1B-IT"}
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -36,9 +37,9 @@ FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 PREFERENCE_MODELS = ("Qwen3-0.6B", "DeepSeek-R1-1.5B", "Gemma-3-1B-IT")
 PREFERENCE_TRAINERS = {
-    "GRPO": ("step3_Tune.RL.GRPO.run.grpo_judge", "train_preference_grpo", "preference_grpo"),
-    "PPO": ("step3_Tune.RL.PPO.run.ppo_judge", "train_preference_ppo", "preference_ppo"),
-    "DPO": ("step3_Tune.RL.DPO.train", "train_dpo", "preference_dpo"),
+    "GRPO": ("Tune.RL.GRPO.run.grpo_judge", "train_preference_grpo", "preference_grpo"),
+    "PPO": ("Tune.RL.PPO.run.ppo_judge", "train_preference_ppo", "preference_ppo"),
+    "DPO": ("Tune.RL.DPO.train", "train_dpo", "preference_dpo"),
 }
 
 
@@ -64,7 +65,7 @@ def get_paths(args: Namespace) -> tuple[Path, Path, dict[str, Path]]:
         if not FILE_NAME.fullmatch(value) or value.endswith("."):
             raise ValueError(f"名称格式无效：{value!r}")
     data = ROOT / "Datasets" / args.dataset
-    model = ROOT / "step1_LLM/Models" / args.model / "model.json"
+    model = ROOT / "LLM/Models" / args.model / "model.json"
     if not data.is_dir() or not (data / "task.py").is_file():
         raise ValueError(f"数据集尚未接入：{args.dataset}")
     if not model.is_file():
@@ -128,11 +129,15 @@ def require_run(path: Path, config: dict) -> dict:
     dataset = config["dataset"]
     variants = [config]
     if method == "SFT" or method in TRAINERS:
-        old_source = "tune/SFT" if method == "SFT" else f"tune/RL/{method}"
-        variants.append({**config, "source_config": f"{old_source}/Configs/{model}/{dataset}.json"})
+        old_sources = ("step2_SFT", "tune/SFT") if method == "SFT" else (f"step3_Tune/RL/{method}", f"tune/RL/{method}")
+        variants.extend({**config, "source_config": f"{source}/Configs/{model}/{dataset}.json"} for source in old_sources)
     if method in TRAINERS:
         legacy_adapter = f"Outputs/{dataset}/tune/SFT/{model}/adapter"
         variants += [{**item, "sft_adapter": legacy_adapter} for item in variants]
+    local_path = config["model"]["local_path"]
+    if local_path.startswith("LLM/Models/"):
+        legacy_model = {**config["model"], "local_path": f"step1_LLM/{local_path.removeprefix('LLM/')}"}
+        variants += [{**item, "model": legacy_model} for item in variants]
     if not any(json_hash(item) == digest for item in variants[1:]):
         raise ValueError(f"已有结果的配置与本次不同，请先把已有结果移到备份目录：{path}")
     return record
@@ -146,7 +151,7 @@ def release_cuda() -> None:
 
 
 def evaluate_final(data: Path, paths: dict[str, Path], methods: list[str]) -> None:
-    from step1_LLM.evaluate import evaluate
+    from LLM.evaluate import evaluate
 
     questions = data / "test_final.jsonl"
     dataset_digest = file_hash(questions)
@@ -160,11 +165,13 @@ def evaluate_final(data: Path, paths: dict[str, Path], methods: list[str]) -> No
         if not re.fullmatch(r"[0-9a-f]{64}", config_digest):
             raise ValueError(f"验证配置指纹无效：{directory}")
         snapshot = ROOT / ".cache" / "runs" / directory.relative_to(ROOT / "Outputs") / config_digest / "config.json"
-        config = prepare.read_config(snapshot)
-        if json_hash(config) != config_digest:
-            raise ValueError(f"验证使用的配置已改变：{snapshot}")
         report = output / "metrics.json"
-        if report.is_file():
+        has_report = report.is_file()
+        if not has_report or snapshot.is_file():
+            config = prepare.read_config(snapshot)
+            if json_hash(config) != config_digest:
+                raise ValueError(f"验证使用的配置已改变：{snapshot}")
+        if has_report:
             metrics = read_json(report)
             if (metrics.get("data_sha256") != dataset_digest or metrics.get("config_sha256") != config_digest
                     or metrics.get("run", {}).get("adapter_sha256") != record.get("adapter_sha256")
@@ -179,17 +186,53 @@ def evaluate_final(data: Path, paths: dict[str, Path], methods: list[str]) -> No
             release_cuda()
 
 
+def has_only_comparison_artifacts(directory: Path) -> bool:
+    variants = ("matrix", "standalone", "after_sft")
+    evaluations = tuple(f"eval_{variant}" for variant in variants)
+    adapters = ("adapter_base_init", *(f"adapter_{variant}" for variant in variants))
+    prefixes = tuple(f"{variant}_" for variant in variants)
+    return any((directory / name / "metrics.json").is_file() for name in evaluations) and all(
+        item.name in (*evaluations, *adapters) if item.is_dir() else item.name.startswith(prefixes)
+        for item in directory.iterdir()
+    )
+
+
+def publish_stage(staged: Path, path: Path, *, matrix: bool = False) -> None:
+    path.mkdir(exist_ok=True)
+    # Install the artifact used to detect completion after the other outputs.
+    last = "eval" if matrix else "adapter"
+    with ExitStack() as rollback:
+        for source in sorted(staged.iterdir(), key=lambda item: item.name == last):
+            name = source.name
+            if matrix:
+                name = f"{name}_matrix" if name in ("adapter", "eval") else f"matrix_{name}"
+            target = path / name
+            if target.exists():
+                raise FileExistsError(target)
+            if source.is_dir():
+                source.rename(target)
+                rollback.callback(target.rename, source)
+            else:
+                os.link(source, target)
+                rollback.callback(target.unlink)
+        rollback.pop_all()
+
+
 def run_stage(
     method: str, directory: Path, config: dict, data: Path,
     sft_adapter: Path | None = None, environment: dict | None = None,
 ) -> None:
-    from step1_LLM.evaluate import evaluate
+    from LLM.evaluate import evaluate
 
-    if directory.exists():
+    if not directory.exists():
+        directory.mkdir(parents=True, exist_ok=False)
+    elif has_only_comparison_artifacts(directory):
+        # Claim the regular evaluation directory without modifying the comparison results.
+        (directory / "eval").mkdir(exist_ok=False)
+    else:
         require_run(directory, config)
         print(f"[{method}] 复用 {directory.relative_to(ROOT)}", flush=True)
         return
-    directory.mkdir(parents=True, exist_ok=False)
     run_path = directory.relative_to(ROOT / "Outputs")
     runtime = ROOT / ".cache" / "runs" / run_path / json_hash(prepare.resolve_model_config(config))
     snapshot = runtime / "config.json"
@@ -207,7 +250,7 @@ def run_stage(
             if environment:
                 prepare.write_json(runtime / "environment.json", environment)
         else:
-            module = "step2_SFT.train" if method == "SFT" else TRAINERS[method]
+            module = "Tune.SL.SFT.train" if method == "SFT" else TRAINERS[method]
             train = import_module(module).run
             adapter = directory / "adapter"
             result = train(Namespace(
@@ -269,7 +312,7 @@ def validate_selected_model(config: dict, selected_model: str) -> None:
 def prepare_preference_model(config: dict) -> None:
     """下载后仅用tokenizer检查共享模板和A/B/C边界，再允许进入GPU训练。"""
     from transformers import AutoTokenizer
-    from step1_LLM.judge_eval import PreferenceEncoder
+    from LLM.judge_eval import PreferenceEncoder
 
     path = prepare.prepare_model(config)
     tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
@@ -282,14 +325,14 @@ def prepare_preference_model(config: dict) -> None:
 
 
 def experiment_config(model: str, max_steps: int | None) -> dict:
-    source = root / "step2_SFT" / "Configs" / model / "human_preference.json"
+    source = SFT_SOURCE / "Configs" / model / "human_preference.json"
     params = read_json(source)
     if max_steps is not None:
         params["max_steps"] = max_steps
     config = {
         "dataset": "human_preference",
         "selected_model": model,
-        "model": read_json(root / "step1_LLM" / "Models" / model / "model.json"),
+        "model": read_json(ROOT / "LLM" / "Models" / model / "model.json"),
         "seed": params.pop("seed"),
         "lora": params.pop("lora"),
         "preference": {"max_length": params["max_length"], "eval_batch_size": params.pop("eval_batch_size")},
@@ -316,7 +359,7 @@ def evaluate_preference(config: dict, data: Path, output: Path, *, adapter=None,
 
 
 def evaluate_to_directory(config, data, output, *, adapter=None, limit=None, submission=False) -> dict:
-    from step1_LLM.judge_eval import evaluate_preferences
+    from LLM.judge_eval import evaluate_preferences
 
     if output.exists():
         raise FileExistsError(f"评测目录不完整，请指定新的 --output-dir：{output}")
@@ -348,7 +391,7 @@ def trained_config(adapter: Path, stage: str = "SFT") -> dict:
 
 
 def train_preference_sft(config: dict, data: Path, run_dir: Path, adapter: Path) -> None:
-    from step2_SFT.train import run
+    from Tune.SL.SFT.train import run
 
     if adapter.exists():
         if trained_config(adapter) != prepare.resolve_model_config(config):
@@ -419,7 +462,7 @@ def run_tuning(result: Path, sft_adapter: Path, *, algorithm: str, max_steps=Non
     sft_metrics = evaluate_preference(sft, data["val"], result / "SFT/eval", adapter=sft_adapter, limit=eval_limit)
     stage = result / algorithm
     adapter = stage / "adapter"
-    if stage.exists():
+    if stage.exists() and not has_only_comparison_artifacts(stage):
         if trained_config(adapter, algorithm) != config:
             raise ValueError(f"已有偏好 {algorithm} 的配置或 SFT 权重与本次不同：{stage}")
     else:
@@ -432,7 +475,10 @@ def run_tuning(result: Path, sft_adapter: Path, *, algorithm: str, max_steps=Non
                 trainer(config, data_path=data["train"], output=staged / "adapter",
                         adapter=sft_adapter, log_dir=staged)
                 trained_config(staged / "adapter", algorithm)
-                staged.rename(stage)
+                if stage.exists():
+                    publish_stage(staged, stage)
+                else:
+                    staged.rename(stage)
         finally:
             release_cuda()
     metrics = evaluate_preference(config, data["val"], stage / "eval", adapter=adapter, limit=eval_limit)

@@ -1,26 +1,44 @@
 .venv/
 .cache/
 Outputs/*
-# Keep the curated ToolACE archive visible in Git.
-!Outputs/ToolACE-expanded/
-Outputs/ToolACE-expanded/**/*
-!Outputs/ToolACE-expanded/**/
-!Outputs/ToolACE-expanded/README*.md
-!Outputs/ToolACE-expanded/report.html
-!Outputs/ToolACE-expanded/*/Comparison/figures/*.png
-!Outputs/ToolACE-expanded/*/*/run_summary.json
-!Outputs/ToolACE-expanded/*/*/eval*/metrics.json
-!Outputs/ToolACE-expanded/*/*/eval*/predictions.jsonl
-# Curated three-model comparison reports.
+# Keep the curated ToolACE results visible in Git.
+!Outputs/ToolACE/
+Outputs/ToolACE/**/*
+!Outputs/ToolACE/**/
+!Outputs/ToolACE/README*.md
+!Outputs/ToolACE/*/Comparison/figures/*.png
+# Publish the calculator documentation and the current experiment figures.
 !Outputs/calculator/
 Outputs/calculator/*
-!Outputs/calculator/matrix-v1/
+!Outputs/calculator/README*.md
+!Outputs/calculator/*/
+Outputs/calculator/*/*
+!Outputs/calculator/*/Comparison/
+Outputs/calculator/*/Comparison/*
+!Outputs/calculator/*/Comparison/figures/
+Outputs/calculator/*/Comparison/figures/*
+!Outputs/calculator/*/Comparison/figures/matrix_model_comparison.png
+!Outputs/calculator/*/Comparison/figures/matrix_learning_curves.png
 !Outputs/human_preference/
 Outputs/human_preference/*
-!Outputs/human_preference/matrix-v1/
+!Outputs/human_preference/README*.md
+!Outputs/human_preference/*/
+Outputs/human_preference/*/*
+!Outputs/human_preference/*/Comparison/
+Outputs/human_preference/*/Comparison/*
+!Outputs/human_preference/*/Comparison/figures/
+Outputs/human_preference/*/Comparison/figures/*
+!Outputs/human_preference/*/Comparison/figures/matrix_model_comparison.png
+!Outputs/human_preference/*/Comparison/figures/matrix_learning_curves.png
+# Keep the Arena release archive, competition data, and local training outputs local.
+Project/LLM-Tune-Arena-RLHF/data/*
+!Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/
+Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/*
+!Project/LLM-Tune-Arena-RLHF/data/qwen3-4b-sft/manifest.json
+Project/LLM-Tune-Arena-RLHF/results/qwen3-4b-sft/
 # Keep Kaggle example data local.
 Datasets/human_preference/*.jsonl
-step1_LLM/Models/*/weights/
+LLM/Models/*/weights/
 Datasets/*/raw/
 __pycache__/
 .pytest_cache/

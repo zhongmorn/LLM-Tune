@@ -19,7 +19,6 @@ STAGES = {
     "dpo": Path("DPO"),
 }
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-END_GENERATED_RESULTS = "<!-- END GENERATED RESULTS -->"
 README_TEXT = {
     "README.md": {
         "title": "{dataset} 评估结果",
@@ -46,8 +45,8 @@ README_TEXT = {
         "captions": ("{model} validation success rate", "{model} training curves"),
     },
 }
-LABELS = {"baseline": "Base model", "sft": "SFT", "grpo": "SFT + GRPO", "ppo": "SFT + PPO", "dpo": "SFT + DPO"}
-COLORS = {"baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835", "dpo": "#95704D"}
+LABELS = {"baseline": "Base model", "sft": "SFT", "grpo": "SFT + GRPO", "ppo": "SFT + PPO", "dpo": "SFT + DPO", "rlhf": "SFT + RLHF"}
+COLORS = {"baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835", "dpo": "#95704D", "rlhf": "#496AC1"}
 METRICS = (
     "count", "success_rate", "format_rate", "schema_valid_rate", "mean_generated_tokens",
     "latency_p50_s", "latency_p90_s", "peak_memory_allocated_mb", "error_counts",
@@ -151,10 +150,10 @@ def compare_to_sft(runs: dict[str, dict]) -> dict:
             for label in ("grpo", "ppo", "dpo") if label in runs}
 
 
-def training_series(run: dict) -> tuple[list[int], list[float]]:
-    path = run["directory"] / "train_log.json"
+def training_series(run: dict, *, log_name: str = "train_log.json") -> tuple[list[int], list[float]]:
+    path = run["directory"] / log_name
     history = load_json(path)
-    fields = ("loss",) if run["label"] in ("sft", "dpo") else ("reward", "rewards/strict_tool_reward/mean")
+    fields = ("reward", "rewards/strict_tool_reward/mean") if run["label"] in ("grpo", "ppo") else ("loss",)
     for field in fields:
         points = sorted((int(row["step"]), float(row[field])) for row in history if "step" in row and field in row)
         if not points:
@@ -165,7 +164,7 @@ def training_series(run: dict) -> tuple[list[int], list[float]]:
     raise ValueError(f"训练日志缺少绘图指标：{path}")
 
 
-def draw_figures(report: dict, curves: dict, destination: Path) -> list[Path]:
+def draw_figures(report: dict, curves: dict, destination: Path, *, matrix: bool = False) -> list[Path]:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator, PercentFormatter
@@ -175,38 +174,96 @@ def draw_figures(report: dict, curves: dict, destination: Path) -> list[Path]:
     FigureCanvasAgg(fig)
     ax = fig.subplots()
     rows = report["runs"]
-    rates = [row["success_rate"] for row in rows]
-    bars = ax.bar([LABELS[row["label"]] for row in rows], rates,
-                  color=[COLORS[row["label"]] for row in rows], width=0.62)
-    for bar, row in zip(bars, rows):
-        rate, count = row["success_rate"], row["count"]
-        correct = round(rate * count)
-        ax.annotate(f"{rate:.1%} ({correct}/{count})", (bar.get_x() + bar.get_width() / 2, rate),
+    log_loss = matrix and report["dataset"] == "human_preference"
+    metric = "log_loss" if log_loss else "success_rate"
+    scores = [row[metric] for row in rows]
+    keys = [row["label"] for row in rows]
+    labels = ["Base" if label == "baseline" else label.upper() for label in keys] if matrix else [
+        LABELS[label] for label in keys
+    ]
+    bars = ax.bar(labels, scores, color=[COLORS[label] for label in keys], width=0.62)
+    for bar, row, score in zip(bars, rows, scores, strict=True):
+        if log_loss:
+            annotation = f"{score:.4f}"
+        else:
+            count = row["count"]
+            correct = round(score * count)
+            annotation = f"{correct}/{count}" if matrix else f"{score:.1%} ({correct}/{count})"
+        ax.annotate(annotation, (bar.get_x() + bar.get_width() / 2, score),
                     xytext=(0, 5), textcoords="offset points", ha="center", va="bottom")
-    ax.set(ylim=(0, 1.12), ylabel="Accuracy", title=f"{report['model']} | {report['dataset']}")
-    ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
-    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    dataset = report["dataset"]
+    title = f"{report['model']} | {dataset}"
+    if matrix:
+        title = f"{report['model']} | {rows[0]['count']} validation questions"
+    ax.set_title(title)
+    if log_loss:
+        ax.set(ylim=(0, max(scores) * 1.14 or 1), ylabel="Log Loss (lower is better)")
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
+    else:
+        ax.set(ylim=(0, 1.12), ylabel="Pass rate" if matrix else "Accuracy")
+        ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
+        ax.yaxis.set_major_formatter(PercentFormatter(1))
     ax.grid(axis="y", color="#E7EEF0")
     ax.set_axisbelow(True)
-    comparison = destination / "model_comparison.png"
+    prefix = "matrix_" if matrix else ""
+    comparison = destination / f"{prefix}model_comparison.png"
     fig.savefig(comparison, dpi=160)
     paths = [comparison]
 
     if curves:
-        fig = Figure(figsize=(4.7 * len(curves), 4), layout="constrained")
+        grid = (2, 3) if matrix else (1, len(curves))
+        size = (8.5, 4.5) if matrix else (4.7 * len(curves), 4)
+        fig = Figure(figsize=size, layout="constrained")
         FigureCanvasAgg(fig)
-        axes = fig.subplots(ncols=len(curves), squeeze=False)[0]
+        axes = fig.subplots(*grid, squeeze=False).ravel()
         for ax, (label, (steps, values)) in zip(axes, curves.items()):
             ax.plot(steps, values, color=COLORS[label], linewidth=1.5, marker="." if len(steps) < 15 else None)
-            ax.set_title(f"{label.upper()} training")
-            ax.set_xlabel("Rollout" if label == "ppo" else "Optimizer step")
-            ax.set_ylabel("Loss" if label in ("sft", "dpo") else "Mean rollout reward")
-            ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
+            ax.set_title(label.upper() if matrix else f"{label.upper()} training")
+            step_name = "Optimizer step"
+            if label == "ppo":
+                step_name = "Rollout"
+            elif matrix and label == "grpo":
+                step_name = "Training step"
+            ax.set_xlabel(step_name)
+            reward = label in ("grpo", "ppo")
+            ax.set_ylabel("Mean reward" if matrix and reward else "Mean rollout reward" if reward else "Loss")
+            if matrix and reward:
+                ax.set(ylim=(-0.06, 1.06), yticks=[0, 0.5, 1])
+            if matrix and len(steps) <= 3:
+                ax.set_xticks(steps)
+            else:
+                ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
             ax.grid(axis="y", color="#E7EEF0")
-        learning = destination / "learning_curves.png"
+        for ax in axes[len(curves):]:
+            ax.set_axis_off()
+        learning = destination / f"{prefix}learning_curves.png"
         fig.savefig(learning, dpi=160)
         paths.append(learning)
     return paths
+
+
+def write_matrix_figures(model_dir: Path, evaluations: dict[str, dict]) -> None:
+    stages = {**STAGES, "rlhf": Path("RLHF")}
+    dataset = model_dir.parent.name
+    metric = "log_loss" if dataset == "human_preference" else "success_rate"
+    report = {
+        "model": model_dir.name,
+        "dataset": dataset,
+        "runs": [
+            {"label": label, **{key: evaluations[method.name][key] for key in (metric, "count")}}
+            for label, method in stages.items()
+        ],
+    }
+    curves = {
+        label: training_series({"directory": model_dir / method, "label": label}, log_name="matrix_train_log.json")
+        for label, method in stages.items() if label != "baseline"
+    }
+    with TemporaryDirectory(prefix=".comparison-", dir=model_dir) as temporary:
+        figures = draw_figures(report, curves, Path(temporary) / "figures", matrix=True)
+        output = model_dir / "Comparison" / "figures"
+        output.mkdir(parents=True, exist_ok=True)
+        for figure in figures:
+            figure.replace(output / figure.name)
 
 
 def markdown_table(header: str, rows: list[tuple[str, ...]]) -> list[str]:
@@ -224,6 +281,14 @@ def markdown_table(header: str, rows: list[tuple[str, ...]]) -> list[str]:
 def dataset_readmes(
     dataset_dir: Path, current_runs: dict[str, dict], current_report: dict,
 ) -> dict[str, str]:
+    missing_readmes = {
+        filename: labels
+        for filename, labels in README_TEXT.items()
+        if not (dataset_dir / filename).exists()
+    }
+    if not missing_readmes:
+        return {}
+
     current = current_report["model"]
     results = []
     comparisons = []
@@ -268,7 +333,7 @@ def dataset_readmes(
         result_rows.append((model, method, *split_cells, f"{correct} / {count}", f"{correct / count:.2%}"))
 
     readmes = {}
-    for filename, labels in README_TEXT.items():
+    for filename, labels in missing_readmes.items():
         title = labels["title"].format(dataset=dataset_dir.name)
         lines = [f"# {title}", "", labels["switch"], ""]
         if show_split:
@@ -294,15 +359,7 @@ def dataset_readmes(
                 *markdown_table(labels["charts_columns"], chart_rows),
             ])
 
-        readme = dataset_dir / filename
-        suffix = "\n"
-        if readme.is_file():
-            # 各语言独立保留生成标记后的手写内容及换行。
-            _, marker, authored = readme.read_bytes().decode("utf-8").partition(END_GENERATED_RESULTS)
-            if marker:
-                suffix = authored
-        generated = "\n".join(lines).rstrip("\n")
-        readmes[filename] = f"{generated}\n\n{END_GENERATED_RESULTS}{suffix}"
+        readmes[filename] = "\n".join(lines).rstrip("\n") + "\n"
     return readmes
 
 
