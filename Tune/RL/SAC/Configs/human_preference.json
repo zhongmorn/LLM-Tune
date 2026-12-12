@@ -1,0 +1,11 @@
+{
+  "seed": 42,
+  "max_steps": 24,
+  "batch_size": 2,
+  "learning_rate": 0.00001,
+  "critic_lr": 0.003,
+  "critic_updates": 32,
+  "alpha": 0.02,
+  "max_prompt_length": 768,
+  "max_completion_length": 128
+}

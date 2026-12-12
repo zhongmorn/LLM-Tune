@@ -18,7 +18,7 @@ from LLM.evaluate import adapter_hashes, json_hash
 
 MODEL = "Qwen3-0.6B"  # 也可选 DeepSeek-R1-1.5B、Gemma-3-1B-IT
 DATASET = "calculator"  # 对应 Datasets/ 下已准备好的数据集目录
-ALGORITHM = "both"  # GRPO、PPO、DPO；both 保留原 GRPO/PPO 组合。
+ALGORITHM = "both"  # both 保留 GRPO/PPO 组合，all 也运行 DPO 和 SAC。
 STEP = "all"  # "1"、"2"、"3"、"all" 或 "compare"
 EVAL_SEED = 42
 EVAL_MAX_NEW_TOKENS = 128
@@ -30,6 +30,7 @@ TRAINERS = {
     "GRPO": "Tune.RL.GRPO.train",
     "PPO": "Tune.RL.PPO.train",
     "DPO": "Tune.RL.DPO.train",
+    "SAC": "Tune.RL.SAC.train",
 }
 MODEL_ALIASES = {"Qwen3": "Qwen3-0.6B", "DeepSeek": "DeepSeek-R1-1.5B", "Gemma": "Gemma-3-1B-IT"}
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -40,6 +41,7 @@ PREFERENCE_TRAINERS = {
     "GRPO": ("Tune.RL.GRPO.run.grpo_judge", "train_preference_grpo", "preference_grpo"),
     "PPO": ("Tune.RL.PPO.run.ppo_judge", "train_preference_ppo", "preference_ppo"),
     "DPO": ("Tune.RL.DPO.train", "train_dpo", "preference_dpo"),
+    "SAC": ("Tune.RL.SAC.train", "train_sac", "preference_sac"),
 }
 
 
@@ -78,6 +80,8 @@ def get_paths(args: Namespace) -> tuple[Path, Path, dict[str, Path]]:
 def training_config(method: str, args: Namespace, base: dict) -> dict:
     directory = SFT_SOURCE if method == "SFT" else RL_SOURCE / method
     path = directory / "Configs" / args.model / f"{args.dataset}.json"
+    if method == "SAC":
+        path = directory / "Configs" / f"{args.dataset}.json"
     if not path.is_file():
         raise FileNotFoundError(f"缺少这组训练参数：{path}")
     params = read_json(path)
@@ -454,8 +458,11 @@ def run_tuning(result: Path, sft_adapter: Path, *, algorithm: str, max_steps=Non
     data = {key: result / "data" / f"{key}.jsonl" for key in ("train", "val")}
     if {name: file_hash(path) for name, path in data.items()} != sft["data_sha256"]:
         raise ValueError("当前训练或验证划分与 SFT 记录不一致")
-    source = RL_SOURCE / algorithm / "Configs" / sft["selected_model"] / "human_preference.json"
-    params = read_json(source)
+    if algorithm == "SAC":
+        params = training_config(algorithm, Namespace(model=sft["selected_model"], dataset="human_preference"), {})["sac"]
+    else:
+        source = RL_SOURCE / algorithm / "Configs" / sft["selected_model"] / "human_preference.json"
+        params = read_json(source)
     if max_steps is not None:
         params["max_steps"] = max_steps
     config = {**sft, config_key: params, "sft_adapter_files_sha256": adapter_hashes(sft_adapter)}
@@ -493,7 +500,7 @@ def run_preference(args: Namespace, parser: ArgumentParser) -> None:
     if args.step not in ("prepare", "1", "2", "3", "all", "submit"):
         parser.error("human_preference 的 --step 支持 prepare、1、2、3、all、submit")
     if args.algorithm not in (None, *PREFERENCE_TRAINERS, "all", "both") or (args.algorithm and args.step not in ("3", "all", "submit")):
-        parser.error("偏好任务的 --algorithm GRPO/PPO/DPO/all/both 支持 --step 3、all、submit")
+        parser.error("偏好任务的 --algorithm GRPO/PPO/DPO/SAC/all/both 支持 --step 3、all、submit")
     for key in ("max_steps", "train_limit", "val_limit"):
         value = getattr(args, key)
         if value is not None and value <= 0:

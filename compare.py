@@ -17,6 +17,7 @@ STAGES = {
     "grpo": Path("GRPO"),
     "ppo": Path("PPO"),
     "dpo": Path("DPO"),
+    "sac": Path("SAC"),
 }
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 README_TEXT = {
@@ -45,8 +46,8 @@ README_TEXT = {
         "captions": ("{model} validation success rate", "{model} training curves"),
     },
 }
-LABELS = {"baseline": "Base model", "sft": "SFT", "grpo": "SFT + GRPO", "ppo": "SFT + PPO", "dpo": "SFT + DPO", "rlhf": "SFT + RLHF"}
-COLORS = {"baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835", "dpo": "#95704D", "rlhf": "#496AC1"}
+LABELS = {"baseline": "Base model", "sft": "SFT", "grpo": "SFT + GRPO", "ppo": "SFT + PPO", "dpo": "SFT + DPO", "rlhf": "SFT + RLHF", "sac": "SFT + SAC"}
+COLORS = {"baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835", "dpo": "#95704D", "rlhf": "#496AC1", "sac": "#A14875"}
 METRICS = (
     "count", "success_rate", "format_rate", "schema_valid_rate", "mean_generated_tokens",
     "latency_p50_s", "latency_p90_s", "peak_memory_allocated_mb", "error_counts",
@@ -112,7 +113,7 @@ def validate_comparable(runs: dict[str, dict]) -> None:
                 if run["by_id"][item_id][field] != expected[field]:
                     raise ValueError(f"{label} 评估题目 {item_id} 的 {field} 与基座评估不同。")
 
-    for label in ("grpo", "ppo", "dpo"):
+    for label in ("grpo", "ppo", "dpo", "sac"):
         if label not in runs:
             continue
         sft = runs.get("sft")
@@ -147,7 +148,7 @@ def paired_bootstrap(reference: dict, candidate: dict, *, seed: int = 42, sample
 def compare_to_sft(runs: dict[str, dict]) -> dict:
     validate_comparable(runs)
     return {label: paired_bootstrap(runs["sft"], runs[label])
-            for label in ("grpo", "ppo", "dpo") if label in runs}
+            for label in ("grpo", "ppo", "dpo", "sac") if label in runs}
 
 
 def training_series(run: dict, *, log_name: str = "train_log.json") -> tuple[list[int], list[float]]:
@@ -242,8 +243,129 @@ def draw_figures(report: dict, curves: dict, destination: Path, *, matrix: bool 
     return paths
 
 
-def write_matrix_figures(model_dir: Path, evaluations: dict[str, dict]) -> None:
-    stages = {**STAGES, "rlhf": Path("RLHF")}
+MATRIX_MODES = ("standalone", "after_sft")
+MATRIX_METHODS = ("GRPO", "PPO", "DPO", "RLHF", "SAC")
+MATRIX_STYLES = {
+    "standalone": {"label": "From base", "color": "#3B6598", "linestyle": "-", "marker": "o"},
+    "after_sft": {"label": "From SFT", "color": "#008575", "linestyle": "--", "marker": "x"},
+}
+
+
+def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patheffects import withStroke
+    from matplotlib.ticker import MaxNLocator, PercentFormatter
+
+    loss = model_dir.parent.name == "human_preference"
+    metric = "log_loss" if loss else "success_rate"
+    baseline, sft = (load_json(model_dir / method / "eval_standalone/metrics.json")
+                     for method in ("LLM", "SFT"))
+    count = baseline["count"]
+    scope = (count, baseline["data_sha256"])
+    scores = {
+        mode: [load_json(model_dir / method / f"eval_{mode}/metrics.json") for method in MATRIX_METHODS]
+        for mode in MATRIX_MODES
+    }
+    for row in (baseline, sft, *(row for rows in scores.values() for row in rows)):
+        if (row["count"], row["data_sha256"]) != scope or not math.isfinite(row[metric]):
+            raise ValueError(f"矩阵成绩与基座评估范围不一致：{model_dir}")
+
+    def label(score):
+        return f"{score:.4f}" if loss else f"{round(score * count)}/{count}"
+
+    fig = Figure(figsize=(8.5, 4.5), layout="constrained")
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
+    ax.axhline(baseline[metric], color="#657589", linestyle=":", label=f"Base {label(baseline[metric])}")
+    ax.axhline(sft[metric], color="#BE5634", linestyle="--", label=f"SFT {label(sft[metric])}")
+    positions = range(len(MATRIX_METHODS))
+    for mode, offset in zip(MATRIX_MODES, (-0.19, 0.19), strict=True):
+        values = [row[metric] for row in scores[mode]]
+        style = MATRIX_STYLES[mode]
+        bars = ax.bar([position + offset for position in positions], values, width=0.36,
+                      color=style["color"], label=style["label"])
+        ax.bar_label(bars, labels=[label(value) for value in values], padding=4, fontsize=9,
+                     path_effects=[withStroke(linewidth=2, foreground="white")])
+    ax.set_xticks(list(positions), MATRIX_METHODS)
+    ax.set_title(f"{model_dir.name} | {count} validation examples")
+    if loss:
+        ceiling = max(row[metric] for row in (baseline, sft, *scores["standalone"], *scores["after_sft"]))
+        ax.set(ylim=(0, ceiling * 1.15 or 1), ylabel="Log Loss (lower is better)")
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
+    else:
+        ax.set(ylim=(0, 1.14), ylabel="Pass rate", yticks=[0, 0.25, 0.5, 0.75, 1])
+        ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.grid(axis="y", color="#E7EEF0")
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.11), ncol=4, frameon=False, fontsize=9)
+    output = destination / "matrix_model_comparison.png"
+    fig.savefig(output, dpi=160, metadata={"Description": "Validation scores by method and starting point, including SAC."})
+    return output
+
+
+def draw_matrix_training_curves(model_dir: Path, destination: Path) -> Path:
+    """Plot recorded training metrics for the two starts in the experiment matrix."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import MaxNLocator
+
+    starts = tuple(MATRIX_STYLES.items())
+    panels = (
+        ("SFT", "SFT", "loss", "Loss", "Update"),
+        ("GRPO", "GRPO", "reward", "Mean reward", "Round"),
+        ("PPO", "PPO", "reward", "Mean reward", "Round"),
+        ("DPO", "DPO", "loss", "Loss", "Update"),
+        ("RLHF", "RLHF", "loss", "Loss", "Update"),
+        ("SAC", "SAC actor", "loss", "Policy loss", "Update"),
+        ("SAC", "SAC critic", "critic_loss", "Q loss", "Policy update"),
+    )
+    fig = Figure(figsize=(11.4, 4.8), layout="constrained")
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, 4).ravel()
+    for ax, (algorithm, title, metric, ylabel, xlabel) in zip(axes, panels):
+        for start, style in (starts[:1] if algorithm == "SFT" else starts):
+            file = model_dir / algorithm / f"{start}_train_log.json"
+            history = [row for row in load_json(file) if "step" in row and metric in row]
+            if not history:
+                raise ValueError(f"Missing {metric} training points: {file}")
+            points = sorted((int(row["step"]), float(row[metric])) for row in history)
+            steps, values = zip(*points)
+            if len(set(steps)) != len(steps) or not all(math.isfinite(value) for value in values):
+                raise ValueError(f"Invalid {metric} training points: {file}")
+            ax.plot(steps, values, linewidth=1.6, markersize=4, **style)
+        ax.set(title=title, xlabel=xlabel, ylabel=ylabel)
+        ax.tick_params(labelsize=9)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=4))
+        if metric == "reward":
+            ax.set(ylim=(-0.06, 1.06), yticks=[0, 0.5, 1])
+        ax.grid(axis="y", color="#E7EEF0")
+        ax.set_axisbelow(True)
+
+    axes[-1].set_axis_off()
+    axes[-1].legend(handles=[Line2D([], [], linewidth=1.6, **style) for _, style in starts],
+                    loc="center", frameon=False)
+    destination.mkdir(parents=True, exist_ok=True)
+    filename = destination / "matrix_learning_curves.png"
+    fig.savefig(filename, dpi=160, metadata={"Description": "Training curves including SAC policy and Q losses."})
+    return filename
+
+
+def write_matrix_figures(model_dir: Path, evaluations: dict[str, dict] | None = None) -> None:
+    """Refresh the existing comparison figures from archived two-start runs."""
+    if evaluations is None:
+        output = model_dir / "Comparison" / "figures"
+        output.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".comparison-", dir=model_dir) as temporary:
+            scratch = Path(temporary)
+            figures = [draw_matrix_scores(model_dir, scratch), draw_matrix_training_curves(model_dir, scratch)]
+            for figure in figures:
+                figure.replace(output / figure.name)
+        return
+    stages = {label: method for label, method in STAGES.items() if label != "sac" or "SAC" in evaluations}
+    stages["rlhf"] = Path("RLHF")
     dataset = model_dir.parent.name
     metric = "log_loss" if dataset == "human_preference" else "success_rate"
     report = {

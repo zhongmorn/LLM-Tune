@@ -31,7 +31,7 @@ Kaggle 人类偏好预测项目融合 Qwen3-4B 的 SFT 预测和 Qwen3-8B 的 RL
 
 ## 数据集与实验结果
 
-本轮共完成 150 组评测。每个数据集固定 64 条训练样本和 32 条验证样本。每个模型分别评估基座、单独 SFT，以及从基座独立运行的 GRPO、PPO、DPO 和 RLHF。四种方法还各自从同一份 SFT 权重接续训练。
+本轮共 180 组评测。每个数据集用 64 条训练样本和 32 条验证样本。五个模型评估基座和 SFT，GRPO、PPO、DPO、RLHF、SAC 各从基座和同一份 SFT 权重起跑。
 
 | 数据集 | 任务与指标 | 实验结果 | 来源 |
 | :--- | :--- | :--- | :--- |
@@ -58,6 +58,7 @@ Kaggle 人类偏好预测项目融合 Qwen3-4B 的 SFT 预测和 Qwen3-8B 的 RL
 | [PPO](Tune/RL/PPO/train.py) | 强化学习 | [Configs](Tune/RL/PPO/Configs/) |
 | [DPO](Tune/RL/DPO/train.py) | 强化学习 | [Configs](Tune/RL/DPO/Configs/) |
 | [RLHF](Tune/RL/RLHF/train.py) | 强化学习 | [策略优化目标](Tune/RL/RLHF/run/discrete_reward.py) |
+| [SAC](Tune/RL/SAC/train.py) | 离散强化学习 | [Configs](Tune/RL/SAC/Configs/) |
 
 ## 运行
 
@@ -69,7 +70,7 @@ python main.py --dataset calculator --model Qwen3-0.6B --algorithm DPO
 python main.py --dataset calculator --model Qwen3-0.6B --step test --algorithm DPO
 ```
 
-运行 ToolACE 时将数据集换成 `ToolACE`。已有基座评估和 SFT 权重时，可用 `--step 3 --algorithm DPO` 继续训练。`--algorithm all` 运行 GRPO、PPO 和 DPO。
+运行 ToolACE 时将数据集换成 `ToolACE`。已有基座评估和 SFT 权重时，可用 `--step 3 --algorithm DPO` 继续训练。`--algorithm all` 运行 GRPO、PPO、DPO 和 SAC。用 `--step 3 --algorithm SAC` 从已完成的 SFT 权重接着跑 SAC。
 
 ## 许可证
 

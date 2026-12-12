@@ -31,7 +31,7 @@ The Kaggle preference prediction project blends predictions from Qwen3-4B with S
 
 ## Datasets and results
 
-The latest comparison covers 150 evaluations. Each dataset uses 64 training examples and 32 validation examples. For each model, we evaluate the base, standalone SFT, and standalone GRPO, PPO, DPO, and RLHF. We also continue training with each of the four methods from the same SFT checkpoint.
+The comparison covers 180 evaluations. Each dataset uses 64 training and 32 validation examples. For each of five models, we evaluate the base model and SFT, then run GRPO, PPO, DPO, RLHF, and SAC from both starting points.
 
 | Dataset | Task and metric | Results | Source |
 | :--- | :--- | :--- | :--- |
@@ -58,6 +58,7 @@ The latest comparison covers 150 evaluations. Each dataset uses 64 training exam
 | [PPO](Tune/RL/PPO/train.py) | Reinforcement learning | [Configs](Tune/RL/PPO/Configs/) |
 | [DPO](Tune/RL/DPO/train.py) | Reinforcement learning | [Configs](Tune/RL/DPO/Configs/) |
 | [RLHF](Tune/RL/RLHF/train.py) | Reinforcement learning | [Policy objective](Tune/RL/RLHF/run/discrete_reward.py) |
+| [SAC](Tune/RL/SAC/train.py) | Discrete reinforcement learning | [Configs](Tune/RL/SAC/Configs/) |
 
 ## Run
 
@@ -69,7 +70,7 @@ python main.py --dataset calculator --model Qwen3-0.6B --algorithm DPO
 python main.py --dataset calculator --model Qwen3-0.6B --step test --algorithm DPO
 ```
 
-Set the dataset to `ToolACE` to run the tool-calling task. Once the base evaluation and SFT are complete, use `--step 3 --algorithm DPO` to continue training. `--algorithm all` runs GRPO, PPO, and DPO.
+Set the dataset to `ToolACE` to run the tool-calling task. Once the base evaluation and SFT are complete, use `--step 3 --algorithm DPO` to continue training. `--algorithm all` runs GRPO, PPO, DPO, and SAC. Use `--step 3 --algorithm SAC` to run only SAC from a completed SFT adapter.
 
 ## License
 
