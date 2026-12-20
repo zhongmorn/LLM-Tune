@@ -1,9 +1,10 @@
-"""Train sigmoid DPO from SFT, with a fixed, auditable initial reference policy."""
+"""Shared pairwise LoRA trainer. DPO and IPO use a fixed initial reference."""
 from __future__ import annotations
 
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
 import json
 from pathlib import Path
 import traceback
@@ -16,7 +17,7 @@ from LLM.judge_eval import PreferenceEncoder
 from LLM.prepare import load_model_and_tokenizer, read_config, seed_everything, write_json
 from Tune.SL.SFT.train import (load_training_records, measure_update, prepare_output,
                             project_path, snapshot_trainable, state_fingerprint)
-from .run.core import DPOSettings, fit_pairs
+from .run.core import DPOSettings, dpo_loss, fit_pairs
 from .run.pairs import build_pairs
 from .run.scoring import PreferencePairScorer, ToolPairScorer
 
@@ -40,15 +41,35 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
               max_steps: int | None = None, limit: int | None = None,
               log_dir: Path | None = None) -> dict:
     """Public API for all three tasks. Human preference uses config['preference_dpo']."""
+    return train_pairs(config, method="dpo", loss_fn=dpo_loss, use_reference=True,
+                       loss_protocol="negative log sigmoid of beta * reference-corrected sum logp gap",
+                       data_path=data_path, output=output, adapter=adapter,
+                       max_steps=max_steps, limit=limit, log_dir=log_dir)
+
+
+def train_pairs(config: dict, *, method: str, loss_fn, use_reference: bool, loss_protocol: str,
+                data_path: Path, output: Path, adapter: Path, loss_options=(),
+                max_steps: int | None = None, limit: int | None = None,
+                log_dir: Path | None = None) -> dict:
+    """Share the LoRA update loop while each trainer supplies its own objective."""
     config = deepcopy(config)
     preference = config.get("dataset") == "human_preference"
-    key = "preference_dpo" if preference else "dpo"
+    key = f"preference_{method}" if preference else method
+    if key not in config:
+        raise ValueError(f"Missing training configuration: {key}")
     values = dict(config[key])
     if max_steps is not None:
         values["max_steps"] = max_steps
         values["save_at_steps"] = [step for step in values.get("save_at_steps", []) if step <= max_steps]
-    cfg = DPOSettings(**values)
-    cfg.validate()
+    options = values.copy()
+    missing = [name for name in loss_options if name not in options]
+    if missing:
+        raise ValueError(f"Missing {key} parameters: {', '.join(missing)}")
+    extra = {name: options.pop(name) for name in loss_options}
+    if extra:
+        loss_fn = partial(loss_fn, **extra)
+    cfg = DPOSettings(**options)
+    cfg.validate(method)
     # Keep the supplied config unchanged for existing experiment identity checks.
     if max_steps is not None:
         config[key] = values
@@ -69,30 +90,32 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
     seed = int(config.get("seed", 42))
     pairs = build_pairs(records, config, seed)
     if not torch.cuda.is_available():
-        raise RuntimeError("DPO model training requires CUDA; CPU helper tests do not")
+        raise RuntimeError("Pairwise training requires CUDA")
     prepare_output(output)
     logs.mkdir(parents=True, exist_ok=True)
     compact_pairs = [{key: value for key, value in pair.items() if key != "record"} for pair in pairs]
     _write_jsonl(logs / "preference_pairs.jsonl", compact_pairs)
     summary = dict(
-        stage="preference_dpo" if preference else "dpo", status="running", config=config,
-        actual_dpo=asdict(cfg), data_path=str(data_path), data_sha256=data_hash,
+        stage=key, status="running", config=config,
+        data_path=str(data_path), data_sha256=data_hash,
         training_rows=len(records), sft_adapter=str(adapter), sft_adapter_files_sha256=source_hashes,
         output=str(output), pairs_sha256=sha256_file(logs / "preference_pairs.jsonl"),
         pair_protocol=compact_pairs[0]["pair_protocol"],
-        loss_protocol="mean sigmoid DPO: -logsigmoid(beta*((logp_chosen-logp_rejected)-(ref_chosen-ref_rejected)))",
-        reference_protocol="all scheduled pairs scored by the untouched SFT policy before any update; immutable cached logps",
-        probability_protocol=("single A/B/C judge action; conditional label softmax; EOS excluded"
-                              if preference else "sum of completion token logps including EOS; prompt/padding masked; no length normalization"),
+        loss_protocol=loss_protocol,
+        reference_protocol="cached initial policy scores" if use_reference else "reference-free",
+        probability_protocol=("single A/B/C judge action, conditional label softmax, EOS excluded"
+                              if preference else ("sum" if method == "dpo" else "mean")
+                              + " of completion token logps including EOS, prompt and padding masked"),
         action_space=["A", "B", "C"] if preference else None,
-        reference_kl="implicit reference-relative DPO objective; no additional sampled KL penalty",
+        reference_kl="implicit" if use_reference else "none",
     )
+    summary[f"actual_{method}"] = {**asdict(cfg), **extra}
     write_json(output / "run_summary.json", summary)
     try:
         seed_everything(seed)
         model, tokenizer = load_model_and_tokenizer(config, adapter=adapter, trainable=True)
         if not isinstance(model, PeftModel):
-            raise TypeError("DPO must continue an existing SFT LoRA adapter")
+            raise TypeError("Pairwise training requires a LoRA adapter")
         model.eval()
         before = snapshot_trainable(model)
         if not before:
@@ -107,18 +130,21 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
         summary["initial_state_matches_sft"] = state_fingerprint(before) == expected if expected else None
         if summary["initial_state_matches_sft"] is False:
             raise ValueError("Loaded LoRA parameters do not match the SFT training fingerprint")
-        summary["reference_policy_sha256"] = state_fingerprint(before)
+        summary["initial_policy_sha256"] = state_fingerprint(before)
+        if use_reference:
+            summary["reference_policy_sha256"] = summary["initial_policy_sha256"]
         score = (PreferencePairScorer(model, PreferenceEncoder(tokenizer, config)) if preference else
-                 ToolPairScorer(model, tokenizer, config, cfg))
+                 ToolPairScorer(model, tokenizer, config, cfg, average=method != "dpo"))
         device = next(model.parameters()).device
         history = []
         torch.cuda.reset_peak_memory_stats(device)
 
         def save_reference(reference, schedule):
-            _write_jsonl(logs / "reference_logps.jsonl", reference)
+            if use_reference:
+                _write_jsonl(logs / "reference_logps.jsonl", reference)
+                summary["reference_logps_sha256"] = sha256_file(logs / "reference_logps.jsonl")
             write_json(logs / "training_schedule.json", {"seed": seed, "pair_ids": [p["id"] for p in pairs],
                                                         "optimizer_batches": schedule})
-            summary["reference_logps_sha256"] = sha256_file(logs / "reference_logps.jsonl")
             summary["training_schedule_sha256"] = sha256_file(logs / "training_schedule.json")
             summary["reference_rows"] = len(reference)
             write_json(output / "run_summary.json", summary)
@@ -127,7 +153,7 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
             history.append(event)
             write_json(logs / "train_log.json", history)
             if event["step"] == 1 or event["step"] % 16 == 0 or event["step"] == cfg.max_steps:
-                print(f"[DPO] {event['step']}/{cfg.max_steps} loss={event['loss']:.6f} "
+                print(f"[{method.upper()}] {event['step']}/{cfg.max_steps} loss={event['loss']:.6f} "
                       f"margin={event['reward_margin']:.4f}", flush=True)
             if event["step"] in cfg.save_at_steps:
                 checkpoint = output / f"checkpoint-{event['step']}"
@@ -138,10 +164,11 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
                     "update": measure_update(model, before), "parent_output": str(output),
                 })
 
-        result = fit_pairs(model, pairs, score, cfg, seed=seed, on_reference=save_reference, on_step=log_step)
+        result = fit_pairs(model, pairs, score, cfg, seed=seed, on_reference=save_reference, on_step=log_step,
+                           loss_fn=loss_fn, use_reference=use_reference)
         update = measure_update(model, before)
         if not update["finite_parameters"]:
-            raise FloatingPointError("DPO produced non-finite adapter parameters")
+            raise FloatingPointError("Pairwise training produced non-finite adapter parameters")
         _save_policy(output, model, tokenizer, config)
         summary.update(
             status="completed" if update["nonzero_update"] else "completed_no_update",
@@ -163,9 +190,13 @@ def train_dpo(config: dict, *, data_path: Path, output: Path, adapter: Path,
         raise
 
 
-def run(args: Namespace) -> dict:
+def run_pairs(args: Namespace, trainer) -> dict:
     log_dir = getattr(args, "log_dir", None)
-    return train_dpo(read_config(project_path(args.config)), data_path=project_path(args.data),
-                     output=project_path(args.output), adapter=project_path(args.sft_adapter),
-                     max_steps=getattr(args, "max_steps", None), limit=getattr(args, "limit", None),
-                     log_dir=project_path(log_dir) if log_dir is not None else None)
+    return trainer(read_config(project_path(args.config)), data_path=project_path(args.data),
+                   output=project_path(args.output), adapter=project_path(args.sft_adapter),
+                   max_steps=getattr(args, "max_steps", None), limit=getattr(args, "limit", None),
+                   log_dir=project_path(log_dir) if log_dir is not None else None)
+
+
+def run(args: Namespace) -> dict:
+    return run_pairs(args, train_dpo)

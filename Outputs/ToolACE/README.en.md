@@ -25,41 +25,61 @@ Each sample includes a user request (`request`), candidate tools (`tools`), and 
 
 ## Experiment results
 
-All runs use the same 64 training examples and 32 validation questions. SFT takes 16 updates. GRPO and PPO each sample two rounds. DPO and RLHF each take two updates. The Qwen3-4B and Qwen3-8B base weights use NF4. Evaluation uses seed 42, batches of four, and up to 128 generated tokens per question. Both Qwen3-8B PPO runs generate two candidates at a time.
+The comparison uses a fixed training pool of 64 and the first 32 validation examples. SFT takes 16 updates. GRPO and PPO each sample two rounds. DPO and RLHF each take two updates. The Qwen3-4B and Qwen3-8B base weights use NF4. Evaluation uses seed 42, batches of four, and up to 128 generated tokens per question. Both Qwen3-8B PPO runs generate two candidates at a time.
+
+DPO, SimPO, ORPO and IPO each use the same four pairs in two updates at `1e-5`. Each pair contains a reference call and a modified call that fails verification. The three new methods on Qwen3-8B accumulate two single-pair microbatches per update.
 
 SAC runs two policy updates and 64 critic updates with entropy weight α = 0.02. Its replay data uses the verified reference call and a checked incorrect call, with rewards 1 and 0 for each training example. In all 10 ToolACE runs, the mean probability of the correct training candidate was at least 99.9% at both updates. The L2 change in LoRA weights ranged from 0 to 1.33e-09.
 
 ### Standalone fine-tuning
 
-Each standalone run starts from its base model. GRPO, PPO, DPO, RLHF, and SAC share an untrained LoRA initialization that preserves the base policy.
+Each method starts with the same untrained LoRA for its model.
 
-| Model | Base | SFT | GRPO | PPO | DPO | RLHF | SAC |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3-0.6B | 17/32 | 23/32 | 18/32 | 17/32 | 17/32 | 17/32 | 17/32 |
-| DeepSeek-R1-1.5B | 0/32 | 0/32 | 0/32† | 0/32† | 0/32 | 0/32 | 0/32 |
-| Gemma-3-1B-IT | 1/32 | 16/32 | 1/32† | 1/32† | 0/32 | 1/32 | 1/32 |
-| Qwen3-4B | 22/32 | 27/32 | 22/32 | 21/32 | 22/32 | 22/32 | 22/32 |
-| Qwen3-8B | 23/32 | 29/32 | 23/32† | 23/32 | 23/32 | 23/32 | 23/32 |
+| Model | Base | SFT | GRPO | PPO | DPO | RLHF | SAC | SimPO | ORPO | IPO |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 17/32 | 23/32 | 18/32 | 17/32 | 17/32 | 17/32 | 17/32 | 18/32 | 17/32 | 18/32 |
+| DeepSeek-R1-1.5B | 0/32 | 0/32 | 0/32† | 0/32† | 0/32 | 0/32 | 0/32 | 0/32 | 0/32 | 0/32 |
+| Gemma-3-1B-IT | 1/32 | 16/32 | 1/32† | 1/32† | 0/32 | 1/32 | 1/32 | 1/32 | 1/32 | 1/32 |
+| Qwen3-4B | 22/32 | 27/32 | 22/32 | 21/32 | 22/32 | 22/32 | 22/32 | 22/32 | 22/32 | 21/32 |
+| Qwen3-8B | 23/32 | 29/32 | 23/32† | 23/32 | 23/32 | 23/32 | 23/32 | 23/32 | 23/32 | 23/32 |
 
 ### Post-training from SFT
 
-Each combined run starts fresh from the same SFT checkpoint for that model. For each model and method, the two initializations use the same training parameters. RLHF fits rewards using correct and incorrect tool calls constructed by the verifier.
+Each method starts from the same 16-step SFT checkpoint for its model. RLHF fits rewards from verified call pairs.
 
-| Model | SFT | SFT → GRPO | SFT → PPO | SFT → DPO | SFT → RLHF | SFT → SAC |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3-0.6B | 23/32 | 23/32† | 23/32 | 23/32 | 23/32 | 23/32 |
-| DeepSeek-R1-1.5B | 0/32 | 0/32† | 0/32† | 0/32 | 0/32 | 0/32 |
-| Gemma-3-1B-IT | 16/32 | 17/32 | 16/32 | 16/32 | 16/32 | 16/32 |
-| Qwen3-4B | 27/32 | 27/32† | 26/32 | 27/32 | 27/32 | 27/32 |
-| Qwen3-8B | 29/32 | 29/32† | 29/32 | 29/32 | 29/32† | 29/32† |
+| Model | SFT | SFT → GRPO | SFT → PPO | SFT → DPO | SFT → RLHF | SFT → SAC | SFT → SimPO | SFT → ORPO | SFT → IPO |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 23/32 | 23/32† | 23/32 | 23/32 | 23/32 | 23/32 | 23/32 | 24/32 | 23/32 |
+| DeepSeek-R1-1.5B | 0/32 | 0/32† | 0/32† | 0/32 | 0/32 | 0/32 | 0/32 | 0/32 | 0/32 |
+| Gemma-3-1B-IT | 16/32 | 17/32 | 16/32 | 16/32 | 16/32 | 16/32 | 15/32 | 16/32 | 17/32 |
+| Qwen3-4B | 27/32 | 27/32† | 26/32 | 27/32 | 27/32 | 27/32 | 26/32 | 26/32 | 26/32 |
+| Qwen3-8B | 29/32 | 29/32† | 29/32 | 29/32 | 29/32† | 29/32† | 29/32 | 29/32 | 29/32 |
 
 † The LoRA weights stayed unchanged during this run.
 
-Compared with SFT alone, 1 runs pass more questions, 23 match, and 1 pass fewer.
+Compared with SFT, the number of correct calls rose in 3 runs, stayed level in 32 and fell in 5.
+
+DeepSeek-R1-1.5B scored 0/32 after SFT plus each of SimPO, ORPO and IPO. For each run, 31 outputs failed JSON parsing and 30 reached the 128-token limit.
+
+### Qwen3-0.6B · 64 training pairs
+
+Each method restarts from the same SFT checkpoint and sees every pair once in 32 updates. The full validation set includes the first 32 examples. All runs use one seed. The held-out test set stays separate.
+
+| Method | First 32 | All validation | Fixed vs. SFT | Regressed vs. SFT |
+| :--- | ---: | ---: | ---: | ---: |
+| SFT | 23/32 | 72/100 | — | — |
+| SFT → DPO | 23/32 | 69/100 | 1 | 4 |
+| SFT → SimPO | 23/32 | 72/100 | 0 | 0 |
+| SFT → ORPO | 26/32 | 76/100 | 4 | 0 |
+| SFT → IPO | 22/32 | 69/100 | 1 | 4 |
+
+For the weekly Reddit posts request, ORPO removed an extra `cursor: "next"`. On the seven-letter word request, IPO added an unrequested `category: "general"`. Across all 100 questions, invalid JSON fell from five cases to one with ORPO. Wrong arguments remained at 21 cases.
+
+In 51 of 64 training pairs, the wrong call contains `_incorrect`. None of the five SFT models made that error on the first 32 validation examples. Training on actual argument errors would better reflect these failures.
 
 ## Validation and training charts
 
-The left chart compares validation pass rates from base and SFT initializations. The horizontal lines mark the base and standalone SFT scores. The training charts include SAC's policy loss and Q-network loss. Each SAC panel shows the two logged policy updates for both starts.
+Blue starts from the original model and green starts from SFT. The lower panels for Qwen3-0.6B show the longer run. Each loss has its own scale. Click a chart to enlarge.
 
 | Model | Validation pass rate | Training curves |
 | :--- | :---: | :---: |

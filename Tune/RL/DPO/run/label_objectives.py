@@ -6,6 +6,9 @@ import math
 import torch
 from torch.nn import functional as F
 
+from Tune.RL.IPO.train import ipo_loss
+from Tune.RL.ORPO.train import orpo_loss
+from Tune.RL.SimPO.train import simpo_loss
 from .core import dpo_loss
 
 
@@ -26,9 +29,10 @@ def preference_loss(
     shape as logits. DPO weights the reversed preference by label_smoothing
     in [0, 0.5]. IPO fits the reference-corrected gap to 1 / (2 * beta).
     SimPO uses a reference-free, beta-scaled log-probability gap with target
-    margin gamma (the margin parameter). Each label has length one token.
+    margin gamma (the margin parameter). ORPO uses the normalized A/B/C
+    probabilities for the chosen-label NLL and log odds. Labels are one token.
     """
-    if method not in ("dpo", "ipo", "simpo"):
+    if method not in ("dpo", "ipo", "simpo", "orpo"):
         raise ValueError(f"Unknown label preference method: {method!r}")
     if isinstance(beta, bool) or not math.isfinite(beta) or beta <= 0:
         raise ValueError("beta must be finite and positive")
@@ -42,14 +46,18 @@ def preference_loss(
     other_label_offsets = torch.arange(1, 3, device=targets.device)
     alternatives = (gold + other_label_offsets) % 3
     policy = logits.float()
+    if method == "orpo":
+        policy = policy.log_softmax(dim=-1)
     # The common log-softmax normalizer cancels in each label log-probability gap.
     chosen = policy.gather(1, gold)
     rejected = policy.gather(1, alternatives)
 
     if method == "simpo":
-        if isinstance(margin, bool) or not math.isfinite(margin) or margin < 0:
-            raise ValueError("SimPO margin must be finite and nonnegative")
-        return -F.logsigmoid(beta * (chosen - rejected) - margin).mean()
+        losses, _ = simpo_loss(chosen, rejected, beta=beta, gamma=margin)
+        return losses.mean()
+    if method == "orpo":
+        losses, _ = orpo_loss(chosen, rejected, beta=beta)
+        return losses.mean()
 
     if ref_logp is None or ref_logp.shape != logits.shape:
         raise ValueError(f"{method.upper()} requires reference log probabilities of shape (batch, 3)")
@@ -58,8 +66,8 @@ def preference_loss(
     ref_rejected = reference.gather(1, alternatives)
 
     if method == "ipo":
-        gap = (chosen - rejected) - (ref_chosen - ref_rejected)
-        return (gap - 1 / (2 * beta)).square().mean()
+        losses, _ = ipo_loss(chosen, rejected, ref_chosen, ref_rejected, beta=beta)
+        return losses.mean()
 
     if isinstance(label_smoothing, bool) or not 0 <= label_smoothing <= 0.5:
         raise ValueError("DPO label_smoothing must be in [0, 0.5]")

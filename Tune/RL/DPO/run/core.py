@@ -1,4 +1,4 @@
-"""Sigmoid DPO with immutable SFT reference log probabilities and pair-mean loss."""
+"""Pairwise optimization with optional cached reference scores."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -22,19 +22,19 @@ class DPOSettings:
     max_grad_norm: float = 1.0
     save_at_steps: list[int] = field(default_factory=list)
 
-    def validate(self):
+    def validate(self, method="dpo"):
         for name in ("max_steps", "batch_size", "gradient_accumulation_steps", "max_prompt_length", "max_completion_length"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
-                raise ValueError(f"dpo.{name} must be a positive integer")
+                raise ValueError(f"{method}.{name} must be a positive integer")
         for name in ("learning_rate", "beta", "max_grad_norm"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
-                raise ValueError(f"dpo.{name} must be finite and positive")
+                raise ValueError(f"{method}.{name} must be finite and positive")
         if (not isinstance(self.save_at_steps, list)
             or any(type(step) is not int or not 1 <= step <= self.max_steps for step in self.save_at_steps)
             or len(set(self.save_at_steps)) != len(self.save_at_steps)):
-            raise ValueError("dpo.save_at_steps must be distinct optimizer steps within this run")
+            raise ValueError(f"{method}.save_at_steps must be distinct optimizer steps within this run")
 
 
 def dpo_loss(chosen, rejected, reference_chosen, reference_rejected, beta):
@@ -70,8 +70,9 @@ def training_schedule(count, steps, effective_batch, seed):
     return schedule
 
 
-def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None, on_step=None):
-    """Precompute the untouched SFT scores for every scheduled pair, then update.
+def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None, on_step=None,
+              loss_fn=dpo_loss, use_reference=True):
+    """Cache starting-policy scores for DPO/IPO only, then optimize the fixed schedule.
 
     score(batch) returns differentiable (chosen_logps, rejected_logps). The initial
     reference is never recomputed after the first optimizer update. Only scheduled
@@ -82,11 +83,12 @@ def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None,
     sync = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else (lambda: None)
     model.eval()  # Deterministic forward passes; eval mode does not disable autograd.
     schedule = training_schedule(len(pairs), cfg.max_steps, cfg.batch_size * cfg.gradient_accumulation_steps, seed)
-    used = sorted({index for indices in schedule for index in indices})
-    reference = torch.full((len(pairs), 2), float("nan"), dtype=torch.float32)
+    used = sorted({index for indices in schedule for index in indices}) if use_reference else []
+    reference = (torch.full((len(pairs), 2), float("nan"), dtype=torch.float32, device="cpu")
+                 if use_reference else None)
     parameters = [p for p in model.parameters() if p.requires_grad]
     if not parameters:
-        raise ValueError("DPO requires trainable policy parameters")
+        raise ValueError("Pairwise training requires trainable policy parameters")
     sync()
     started = time.perf_counter()
     reference_rows = []
@@ -96,7 +98,7 @@ def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None,
             chosen, rejected = score([pairs[index] for index in indices])
             values = torch.stack((chosen, rejected), dim=-1).detach().float().cpu()
             if not bool(torch.isfinite(values).all()):
-                raise FloatingPointError("Non-finite SFT reference log probability")
+                raise FloatingPointError("Non-finite initial reference log probability")
             reference[indices] = values
             reference_rows.extend({"index": index, "id": pairs[index]["id"],
                                    "chosen_logp": float(value[0]), "rejected_logp": float(value[1])}
@@ -111,14 +113,17 @@ def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None,
     started = time.perf_counter()
     for step, indices in enumerate(schedule, 1):
         optimizer.zero_grad(set_to_none=True)
-        totals = torch.zeros(4, device=device)
+        totals = torch.zeros(4, dtype=torch.float32, device=device)
         for start in range(0, len(indices), cfg.batch_size):
             batch_indices = indices[start:start + cfg.batch_size]
             chosen, rejected = score([pairs[index] for index in batch_indices])
-            ref = reference[batch_indices].to(device)
-            losses, margin = dpo_loss(chosen, rejected, ref[:, 0], ref[:, 1], cfg.beta)
+            if use_reference:
+                ref = reference[batch_indices].to(device)
+                losses, margin = loss_fn(chosen, rejected, ref[:, 0], ref[:, 1], beta=cfg.beta)
+            else:
+                losses, margin = loss_fn(chosen, rejected, beta=cfg.beta)
             if not bool(torch.isfinite(losses).all()):
-                raise FloatingPointError("Non-finite DPO loss")
+                raise FloatingPointError("Non-finite pairwise loss")
             (losses.sum() / len(indices)).backward()
             with torch.no_grad():
                 totals += torch.stack((losses.sum(), margin.sum(), (margin > 0).float().sum(),
@@ -129,6 +134,8 @@ def fit_pairs(model, pairs, score, cfg: DPOSettings, *, seed, on_reference=None,
         event = dict(step=step, optimizer_steps=step, loss=means[0], reward_margin=means[1],
                      reference_relative_pair_accuracy=means[2], policy_logp_margin=means[3],
                      grad_norm=float(grad_norm), training_pairs=len(indices))
+        if not use_reference:
+            event["positive_margin_rate"] = event.pop("reference_relative_pair_accuracy")
         history.append(event)
         if on_step is not None:
             on_step(event, optimizer)

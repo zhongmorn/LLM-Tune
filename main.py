@@ -16,9 +16,9 @@ from LLM import prepare
 from LLM.evaluate import adapter_hashes, json_hash
 
 
-MODEL = "Qwen3-0.6B"  # 也可选 DeepSeek-R1-1.5B、Gemma-3-1B-IT
+MODEL = "Qwen3-0.6B"  # 也可选 DeepSeek-R1-1.5B、Gemma-3-1B-IT、Qwen3-4B、Qwen3-8B
 DATASET = "calculator"  # 对应 Datasets/ 下已准备好的数据集目录
-ALGORITHM = "both"  # both 保留 GRPO/PPO 组合，all 也运行 DPO 和 SAC。
+ALGORITHM = "both"  # both 运行 GRPO/PPO，all 运行 TRAINERS 中的全部方法。
 STEP = "all"  # "1"、"2"、"3"、"all" 或 "compare"
 EVAL_SEED = 42
 EVAL_MAX_NEW_TOKENS = 128
@@ -26,22 +26,28 @@ EVAL_MAX_NEW_TOKENS = 128
 ROOT = Path(__file__).resolve().parent
 SFT_SOURCE = ROOT / "Tune/SL/SFT"
 RL_SOURCE = ROOT / "Tune/RL"
+# Keep the existing CLI and output names, including SIMPO, on case-sensitive systems.
+PAIRWISE_METHODS = {"SIMPO": "SimPO", "ORPO": "ORPO", "IPO": "IPO"}
 TRAINERS = {
     "GRPO": "Tune.RL.GRPO.train",
     "PPO": "Tune.RL.PPO.train",
     "DPO": "Tune.RL.DPO.train",
     "SAC": "Tune.RL.SAC.train",
+    **{method: f"Tune.RL.{folder}.train" for method, folder in PAIRWISE_METHODS.items()},
 }
 MODEL_ALIASES = {"Qwen3": "Qwen3-0.6B", "DeepSeek": "DeepSeek-R1-1.5B", "Gemma": "Gemma-3-1B-IT"}
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
-PREFERENCE_MODELS = ("Qwen3-0.6B", "DeepSeek-R1-1.5B", "Gemma-3-1B-IT")
+NF4_MODELS = ("Qwen3-4B", "Qwen3-8B")
+PREFERENCE_MODELS = ("Qwen3-0.6B", "DeepSeek-R1-1.5B", "Gemma-3-1B-IT", *NF4_MODELS)
 PREFERENCE_TRAINERS = {
     "GRPO": ("Tune.RL.GRPO.run.grpo_judge", "train_preference_grpo", "preference_grpo"),
     "PPO": ("Tune.RL.PPO.run.ppo_judge", "train_preference_ppo", "preference_ppo"),
     "DPO": ("Tune.RL.DPO.train", "train_dpo", "preference_dpo"),
     "SAC": ("Tune.RL.SAC.train", "train_sac", "preference_sac"),
+    **{method: (TRAINERS[method], f"train_{method.lower()}", f"preference_{method.lower()}")
+       for method in PAIRWISE_METHODS},
 }
 
 
@@ -50,6 +56,27 @@ def read_json(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"应为 JSON 对象：{path}")
     return value
+
+
+def model_config(path: Path) -> dict:
+    model = read_json(path)
+    if path.parent.name in NF4_MODELS:
+        model["load_in_4bit"] = True
+    return model
+
+
+def sft_settings(model: str, dataset: str) -> tuple[Path, dict]:
+    path = SFT_SOURCE / "Configs" / model / f"{dataset}.json"
+    if model in NF4_MODELS and not path.is_file():
+        path = SFT_SOURCE / "Configs" / "Qwen3-0.6B" / f"{dataset}.json"
+    params = read_json(path)
+    if model in NF4_MODELS:
+        # 单卡每次只读一条，增加累积次数，保持每次参数更新的样本数。
+        params["gradient_accumulation_steps"] *= params["batch_size"]
+        params["batch_size"] = 1
+        if dataset == "human_preference":
+            params["eval_batch_size"] = 4
+    return path, params
 
 
 def file_hash(path: Path) -> str:
@@ -77,14 +104,21 @@ def get_paths(args: Namespace) -> tuple[Path, Path, dict[str, Path]]:
     return data, model, paths
 
 
+def rl_config_path(method: str, model: str, dataset: str) -> Path:
+    directory = RL_SOURCE / PAIRWISE_METHODS.get(method, method) / "Configs"
+    if method != "SAC" and method not in PAIRWISE_METHODS:
+        directory /= model
+    return directory / f"{dataset}.json"
+
+
 def training_config(method: str, args: Namespace, base: dict) -> dict:
-    directory = SFT_SOURCE if method == "SFT" else RL_SOURCE / method
-    path = directory / "Configs" / args.model / f"{args.dataset}.json"
-    if method == "SAC":
-        path = directory / "Configs" / f"{args.dataset}.json"
-    if not path.is_file():
-        raise FileNotFoundError(f"缺少这组训练参数：{path}")
-    params = read_json(path)
+    if method == "SFT":
+        path, params = sft_settings(args.model, args.dataset)
+    else:
+        path = rl_config_path(method, args.model, args.dataset)
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少这组训练参数：{path}")
+        params = read_json(path)
     config = {
         **base,
         "method": method,
@@ -132,6 +166,9 @@ def require_run(path: Path, config: dict) -> dict:
     model = config["selected_model"]
     dataset = config["dataset"]
     variants = [config]
+    if method in PAIRWISE_METHODS:
+        # Older runs recorded the module that supplied the defaults. Match all other fields.
+        variants.append({**config, "source_config": "Tune/RL/pairwise.py"})
     if method == "SFT" or method in TRAINERS:
         old_sources = ("step2_SFT", "tune/SFT") if method == "SFT" else (f"step3_Tune/RL/{method}", f"tune/RL/{method}")
         variants.extend({**config, "source_config": f"{source}/Configs/{model}/{dataset}.json"} for source in old_sources)
@@ -184,7 +221,8 @@ def evaluate_final(data: Path, paths: dict[str, Path], methods: list[str]) -> No
             continue
         try:
             evaluate(Namespace(config=snapshot, data=questions, output=output, adapter=adapter,
-                               label=label, seed=EVAL_SEED, limit=None, batch_size=16,
+                               label=label, seed=EVAL_SEED, limit=None,
+                               batch_size=4 if config["model"].get("load_in_4bit") else 16,
                                allow_final_test=True, overwrite=False, run_record=record))
         finally:
             release_cuda()
@@ -192,11 +230,11 @@ def evaluate_final(data: Path, paths: dict[str, Path], methods: list[str]) -> No
 
 def has_only_comparison_artifacts(directory: Path) -> bool:
     variants = ("matrix", "standalone", "after_sft")
-    evaluations = tuple(f"eval_{variant}" for variant in variants)
+    evaluations = (*(f"eval_{variant}" for variant in variants), "eval_standalone_full")
     adapters = ("adapter_base_init", *(f"adapter_{variant}" for variant in variants))
     prefixes = tuple(f"{variant}_" for variant in variants)
     return any((directory / name / "metrics.json").is_file() for name in evaluations) and all(
-        item.name in (*evaluations, *adapters) if item.is_dir() else item.name.startswith(prefixes)
+        item.name in (*evaluations, *adapters, "epoch1") if item.is_dir() else item.name.startswith(prefixes)
         for item in directory.iterdir()
     )
 
@@ -288,6 +326,10 @@ def run_stage(
         release_cuda()
 
 
+def algorithm_name(value: str) -> str:
+    return value.lower() if value.lower() in ("all", "both") else value.upper()
+
+
 def selected_algorithms(value: str | None, *, default: str | None = None) -> list[str]:
     if value == "all":
         return list(PREFERENCE_TRAINERS)
@@ -329,19 +371,20 @@ def prepare_preference_model(config: dict) -> None:
 
 
 def experiment_config(model: str, max_steps: int | None) -> dict:
-    source = SFT_SOURCE / "Configs" / model / "human_preference.json"
-    params = read_json(source)
+    source, params = sft_settings(model, "human_preference")
     if max_steps is not None:
         params["max_steps"] = max_steps
     config = {
         "dataset": "human_preference",
         "selected_model": model,
-        "model": read_json(ROOT / "LLM" / "Models" / model / "model.json"),
+        "model": model_config(ROOT / "LLM" / "Models" / model / "model.json"),
         "seed": params.pop("seed"),
         "lora": params.pop("lora"),
         "preference": {"max_length": params["max_length"], "eval_batch_size": params.pop("eval_batch_size")},
         "sft": params,
     }
+    if model in NF4_MODELS:
+        config["source_config"] = source.relative_to(ROOT).as_posix()
     return prepare.resolve_model_config(config)
 
 
@@ -447,6 +490,10 @@ def export_preference(config: dict, adapter: Path, test: Path, run_dir: Path, de
     return submission
 
 
+def preference_params(algorithm: str, model: str) -> dict:
+    return read_json(rl_config_path(algorithm, model, "human_preference"))
+
+
 def run_tuning(result: Path, sft_adapter: Path, *, algorithm: str, max_steps=None,
                eval_limit=None, selected_model=None) -> tuple[dict, Path]:
     if algorithm not in PREFERENCE_TRAINERS:
@@ -458,14 +505,11 @@ def run_tuning(result: Path, sft_adapter: Path, *, algorithm: str, max_steps=Non
     data = {key: result / "data" / f"{key}.jsonl" for key in ("train", "val")}
     if {name: file_hash(path) for name, path in data.items()} != sft["data_sha256"]:
         raise ValueError("当前训练或验证划分与 SFT 记录不一致")
-    if algorithm == "SAC":
-        params = training_config(algorithm, Namespace(model=sft["selected_model"], dataset="human_preference"), {})["sac"]
-    else:
-        source = RL_SOURCE / algorithm / "Configs" / sft["selected_model"] / "human_preference.json"
-        params = read_json(source)
+    params = preference_params(algorithm, sft["selected_model"])
     if max_steps is not None:
         params["max_steps"] = max_steps
-    config = {**sft, config_key: params, "sft_adapter_files_sha256": adapter_hashes(sft_adapter)}
+    seed = params.pop("seed", sft.get("seed", EVAL_SEED))
+    config = {**sft, "seed": seed, config_key: params, "sft_adapter_files_sha256": adapter_hashes(sft_adapter)}
     sft_metrics = evaluate_preference(sft, data["val"], result / "SFT/eval", adapter=sft_adapter, limit=eval_limit)
     stage = result / algorithm
     adapter = stage / "adapter"
@@ -500,7 +544,7 @@ def run_preference(args: Namespace, parser: ArgumentParser) -> None:
     if args.step not in ("prepare", "1", "2", "3", "all", "submit"):
         parser.error("human_preference 的 --step 支持 prepare、1、2、3、all、submit")
     if args.algorithm not in (None, *PREFERENCE_TRAINERS, "all", "both") or (args.algorithm and args.step not in ("3", "all", "submit")):
-        parser.error("偏好任务的 --algorithm GRPO/PPO/DPO/SAC/all/both 支持 --step 3、all、submit")
+        parser.error("偏好任务的 --algorithm 仅支持 --step 3、all、submit")
     for key in ("max_steps", "train_limit", "val_limit"):
         value = getattr(args, key)
         if value is not None and value <= 0:
@@ -517,6 +561,12 @@ def run_preference(args: Namespace, parser: ArgumentParser) -> None:
     test_csv = (args.test_csv or raw / "test.csv").resolve()
     destination = args.submission_file.resolve() if args.submission_file is not None else None
     algorithms = selected_algorithms(args.algorithm, default="GRPO" if args.step == "3" else None)
+    if args.step in ("3", "all"):
+        for algorithm in algorithms:
+            try:
+                preference_params(algorithm, args.model)
+            except FileNotFoundError:
+                parser.error(f"{args.model} 缺少偏好任务 {algorithm} 的训练参数")
     if args.dry_run:
         print(json.dumps({"dataset": args.dataset, "model": args.model, "stage": args.step,
                           "algorithm": args.algorithm or ("GRPO" if args.step == "3" else "SFT"),
@@ -601,7 +651,7 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--dataset", default=DATASET)
-    parser.add_argument("--algorithm", choices=(*TRAINERS, "both", "all"))
+    parser.add_argument("--algorithm", type=algorithm_name, choices=(*TRAINERS, "both", "all"))
     parser.add_argument("--step", choices=("1", "2", "3", "all", "compare", "test", "prepare", "submit"), default=STEP)
     parser.add_argument("--eval-limit", type=int, help="限制验证题数。省略时评估完整验证集。")
     parser.add_argument("--dry-run", action="store_true")
@@ -617,6 +667,17 @@ def main() -> None:
     if args.eval_limit is not None and args.eval_limit < 1:
         parser.error("--eval-limit 必须大于 0")
     args.model = MODEL_ALIASES.get(args.model, args.model)
+    if args.step == "compare":
+        _, _, paths = get_paths(args)
+        if (paths["LLM"] / "eval_standalone/metrics.json").is_file():
+            from compare import write_matrix_figures
+
+            if not args.dry_run:
+                write_matrix_figures(paths["LLM"].parent)
+            print(f"[Matrix] {paths['Comparison'] / 'figures'}")
+            # Regular tool runs have separate figures and may coexist with the matrix.
+            if args.dataset == "human_preference" or not (paths["LLM"] / "eval/metrics.json").is_file():
+                return
     if args.dataset == "human_preference":
         run_preference(args, parser)
         return
@@ -649,13 +710,15 @@ def main() -> None:
 
     base = {
         "selected_model": args.model,
-        "model": read_json(model_file),
+        "model": model_config(model_file),
         "dataset": args.dataset,
         "seed": EVAL_SEED,
         "eval": {"max_new_tokens": EVAL_MAX_NEW_TOKENS},
         "evaluation": {"split": "val", "seed": EVAL_SEED, "limit": args.eval_limit},
     }
-    if args.dataset == "ToolACE":
+    if base["model"].get("load_in_4bit"):
+        base["evaluation"]["batch_size"] = 4
+    elif args.dataset == "ToolACE":
         base["evaluation"]["batch_size"] = 16
     for method in steps:
         if method != "LLM":

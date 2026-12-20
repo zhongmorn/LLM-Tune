@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+PAIR_METHODS = ("SIMPO", "ORPO", "IPO")
 STAGES = {
     "baseline": Path("LLM"),
     "sft": Path("SFT"),
@@ -18,7 +19,9 @@ STAGES = {
     "ppo": Path("PPO"),
     "dpo": Path("DPO"),
     "sac": Path("SAC"),
+    **{method.lower(): Path(method) for method in PAIR_METHODS},
 }
+AFTER_SFT = tuple(label for label in STAGES if label not in ("baseline", "sft"))
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 README_TEXT = {
     "README.md": {
@@ -46,8 +49,15 @@ README_TEXT = {
         "captions": ("{model} validation success rate", "{model} training curves"),
     },
 }
-LABELS = {"baseline": "Base model", "sft": "SFT", "grpo": "SFT + GRPO", "ppo": "SFT + PPO", "dpo": "SFT + DPO", "rlhf": "SFT + RLHF", "sac": "SFT + SAC"}
-COLORS = {"baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835", "dpo": "#95704D", "rlhf": "#496AC1", "sac": "#A14875"}
+METHOD_NAMES = {label: label.upper() for label in (*AFTER_SFT, "sft", "rlhf")}
+METHOD_NAMES.update(baseline="Base", simpo="SimPO")
+LABELS = {"baseline": "Base model", "sft": "SFT",
+          **{key: f"SFT + {METHOD_NAMES[key]}" for key in (*AFTER_SFT, "rlhf")}}
+COLORS = {
+    "baseline": "#8797A4", "sft": "#087F83", "grpo": "#7255A4", "ppo": "#C17835",
+    "dpo": "#95704D", "rlhf": "#496AC1", "sac": "#A14875", "simpo": "#2F7CB5",
+    "orpo": "#568336", "ipo": "#BF5345",
+}
 METRICS = (
     "count", "success_rate", "format_rate", "schema_valid_rate", "mean_generated_tokens",
     "latency_p50_s", "latency_p90_s", "peak_memory_allocated_mb", "error_counts",
@@ -113,7 +123,7 @@ def validate_comparable(runs: dict[str, dict]) -> None:
                 if run["by_id"][item_id][field] != expected[field]:
                     raise ValueError(f"{label} 评估题目 {item_id} 的 {field} 与基座评估不同。")
 
-    for label in ("grpo", "ppo", "dpo", "sac"):
+    for label in AFTER_SFT:
         if label not in runs:
             continue
         sft = runs.get("sft")
@@ -148,7 +158,7 @@ def paired_bootstrap(reference: dict, candidate: dict, *, seed: int = 42, sample
 def compare_to_sft(runs: dict[str, dict]) -> dict:
     validate_comparable(runs)
     return {label: paired_bootstrap(runs["sft"], runs[label])
-            for label in ("grpo", "ppo", "dpo", "sac") if label in runs}
+            for label in AFTER_SFT if label in runs}
 
 
 def training_series(run: dict, *, log_name: str = "train_log.json") -> tuple[list[int], list[float]]:
@@ -171,17 +181,15 @@ def draw_figures(report: dict, curves: dict, destination: Path, *, matrix: bool 
     from matplotlib.ticker import MaxNLocator, PercentFormatter
 
     destination.mkdir()
-    fig = Figure(figsize=(8.5, 4.5), layout="constrained")
+    rows = report["runs"]
+    fig = Figure(figsize=(max(8.5, len(rows) * (1.1 if matrix else 1.6)), 4.5), layout="constrained")
     FigureCanvasAgg(fig)
     ax = fig.subplots()
-    rows = report["runs"]
     log_loss = matrix and report["dataset"] == "human_preference"
     metric = "log_loss" if log_loss else "success_rate"
     scores = [row[metric] for row in rows]
     keys = [row["label"] for row in rows]
-    labels = ["Base" if label == "baseline" else label.upper() for label in keys] if matrix else [
-        LABELS[label] for label in keys
-    ]
+    labels = [(METHOD_NAMES if matrix else LABELS)[key] for key in keys]
     bars = ax.bar(labels, scores, color=[COLORS[label] for label in keys], width=0.62)
     for bar, row, score in zip(bars, rows, scores, strict=True):
         if log_loss:
@@ -212,14 +220,16 @@ def draw_figures(report: dict, curves: dict, destination: Path, *, matrix: bool 
     paths = [comparison]
 
     if curves:
-        grid = (2, 3) if matrix else (1, len(curves))
-        size = (8.5, 4.5) if matrix else (4.7 * len(curves), 4)
+        columns = min(len(curves), 3 if matrix else 4)
+        grid = (math.ceil(len(curves) / columns), columns)
+        size = (8.5, 2.4 * grid[0]) if matrix else (4 * columns, 3.6 * grid[0])
         fig = Figure(figsize=size, layout="constrained")
         FigureCanvasAgg(fig)
         axes = fig.subplots(*grid, squeeze=False).ravel()
         for ax, (label, (steps, values)) in zip(axes, curves.items()):
             ax.plot(steps, values, color=COLORS[label], linewidth=1.5, marker="." if len(steps) < 15 else None)
-            ax.set_title(label.upper() if matrix else f"{label.upper()} training")
+            name = METHOD_NAMES[label]
+            ax.set_title(name if matrix else f"{name} training")
             step_name = "Optimizer step"
             if label == "ppo":
                 step_name = "Rollout"
@@ -244,11 +254,20 @@ def draw_figures(report: dict, curves: dict, destination: Path, *, matrix: bool 
 
 
 MATRIX_MODES = ("standalone", "after_sft")
-MATRIX_METHODS = ("GRPO", "PPO", "DPO", "RLHF", "SAC")
+MATRIX_METHODS = ("GRPO", "PPO", "DPO", "RLHF", "SAC", *PAIR_METHODS)
 MATRIX_STYLES = {
     "standalone": {"label": "From base", "color": "#3B6598", "linestyle": "-", "marker": "o"},
     "after_sft": {"label": "From SFT", "color": "#008575", "linestyle": "--", "marker": "x"},
 }
+
+
+def matrix_methods(model_dir: Path) -> tuple[str, ...]:
+    """Keep older matrices usable. Once a new method starts, require both runs."""
+    return tuple(method for method in MATRIX_METHODS
+                 if method not in PAIR_METHODS or any(
+                     (model_dir / method / f"eval_{mode}").exists()
+                     or (model_dir / method / f"{mode}_train_log.json").exists()
+                     for mode in MATRIX_MODES))
 
 
 def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
@@ -263,8 +282,9 @@ def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
                      for method in ("LLM", "SFT"))
     count = baseline["count"]
     scope = (count, baseline["data_sha256"])
+    methods = matrix_methods(model_dir)
     scores = {
-        mode: [load_json(model_dir / method / f"eval_{mode}/metrics.json") for method in MATRIX_METHODS]
+        mode: [load_json(model_dir / method / f"eval_{mode}/metrics.json") for method in methods]
         for mode in MATRIX_MODES
     }
     for row in (baseline, sft, *(row for rows in scores.values() for row in rows)):
@@ -274,12 +294,22 @@ def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
     def label(score):
         return f"{score:.4f}" if loss else f"{round(score * count)}/{count}"
 
-    fig = Figure(figsize=(8.5, 4.5), layout="constrained")
+    full_sft = model_dir / "SFT/eval_standalone_full/metrics.json"
+    full_paths = {name: model_dir / name / "epoch1/eval_after_sft_full/metrics.json"
+                  for name in ("DPO", *PAIR_METHODS)}
+    extended = full_sft.is_file() and all(p.is_file() for p in full_paths.values())
+    fig = Figure(figsize=(1.7 * len(methods), 8.1 if extended else 4.8), layout="constrained")
     FigureCanvasAgg(fig)
-    ax = fig.subplots()
+    if extended:
+        ax, full = fig.subplots(2, 1, height_ratios=(1.3, 1), gridspec_kw={"hspace": .12})
+    else:
+        ax = fig.subplots()
     ax.axhline(baseline[metric], color="#657589", linestyle=":", label=f"Base {label(baseline[metric])}")
     ax.axhline(sft[metric], color="#BE5634", linestyle="--", label=f"SFT {label(sft[metric])}")
-    positions = range(len(MATRIX_METHODS))
+    if loss:
+        ax.axhline(math.log(3), color="#734987", linestyle="-.", linewidth=1.5,
+                   label=f"Equal A/B/tie {math.log(3):.4f}")
+    positions = range(len(methods))
     for mode, offset in zip(MATRIX_MODES, (-0.19, 0.19), strict=True):
         values = [row[metric] for row in scores[mode]]
         style = MATRIX_STYLES[mode]
@@ -287,8 +317,9 @@ def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
                       color=style["color"], label=style["label"])
         ax.bar_label(bars, labels=[label(value) for value in values], padding=4, fontsize=9,
                      path_effects=[withStroke(linewidth=2, foreground="white")])
-    ax.set_xticks(list(positions), MATRIX_METHODS)
-    ax.set_title(f"{model_dir.name} | {count} validation examples")
+    ax.set_xticks(list(positions), [METHOD_NAMES[method.lower()] for method in methods])
+    ax.set_title(f"{model_dir.name} | {count} validation examples" +
+                 (" | 4 training pairs for DPO, SimPO, ORPO and IPO" if extended else ""))
     if loss:
         ceiling = max(row[metric] for row in (baseline, sft, *scores["standalone"], *scores["after_sft"]))
         ax.set(ylim=(0, ceiling * 1.15 or 1), ylabel="Log Loss (lower is better)")
@@ -298,9 +329,33 @@ def draw_matrix_scores(model_dir: Path, destination: Path) -> Path:
         ax.yaxis.set_major_formatter(PercentFormatter(1))
     ax.grid(axis="y", color="#E7EEF0")
     ax.set_axisbelow(True)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.11), ncol=4, frameon=False, fontsize=9)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.11), ncol=5 if loss else 4, frameon=False, fontsize=9)
+    if extended:
+        rows = [load_json(full_sft), *(load_json(path) for path in full_paths.values())]
+        size = rows[0]["count"]
+        if any(row["count"] != size or row["data_sha256"] != baseline["data_sha256"]
+               or not math.isfinite(row[metric]) for row in rows):
+            raise ValueError(f"Full validation data mismatch: {model_dir}")
+        labels = ["SFT", *(f"SFT + {METHOD_NAMES[name.lower()]}" for name in full_paths)]
+        values = [row[metric] for row in rows]
+        bars = full.bar(labels, values, width=.55, color=["#BE5634"] + [MATRIX_STYLES["after_sft"]["color"]] * 4)
+        full.set_title(f"{model_dir.name} | Full validation ({size}) | SFT alone vs. 32 more updates on 64 pairs")
+        if loss:
+            annotations = [f"{value:.4f}  ({round(row['accuracy'] * size)}/{size} correct)"
+                           for value, row in zip(values, rows)]
+            full.axhline(math.log(3), color="#734987", linestyle="-.", label=f"Equal A/B/tie {math.log(3):.4f}")
+            full.set(ylim=(0, 1.23 * max(max(values), math.log(3))), ylabel="Log Loss (lower is better)")
+            full.legend(loc="upper left", frameon=False, fontsize=9)
+        else:
+            annotations = [f"{round(value * size)}/{size}" for value in values]
+            full.set(ylim=(0, 1.16), ylabel="Pass rate", yticks=[0, .25, .5, .75, 1])
+            full.yaxis.set_major_formatter(PercentFormatter(1))
+        full.bar_label(bars, labels=annotations, padding=4, fontsize=10,
+                       path_effects=[withStroke(linewidth=2, foreground="white")])
+        full.grid(axis="y", color="#E7EEF0")
+        full.set_axisbelow(True)
     output = destination / "matrix_model_comparison.png"
-    fig.savefig(output, dpi=160, metadata={"Description": "Validation scores by method and starting point, including SAC."})
+    fig.savefig(output, dpi=160, metadata={"Description": "Validation scores by method and starting point."})
     return output
 
 
@@ -320,12 +375,24 @@ def draw_matrix_training_curves(model_dir: Path, destination: Path) -> Path:
         ("RLHF", "RLHF", "loss", "Loss", "Update"),
         ("SAC", "SAC actor", "loss", "Policy loss", "Update"),
         ("SAC", "SAC critic", "critic_loss", "Q loss", "Policy update"),
+        *((method, METHOD_NAMES[method.lower()], "loss", "Loss", "Update")
+          for method in matrix_methods(model_dir) if method in PAIR_METHODS),
     )
-    fig = Figure(figsize=(11.4, 4.8), layout="constrained")
+    columns = math.ceil(len(panels) / 2)
+    extra = [name for name in ("DPO", *PAIR_METHODS)
+             if (model_dir / name / "epoch1/after_sft_train_log.json").is_file()]
+    rows = 2 + math.ceil(len(extra) / columns)
+    fig = Figure(figsize=(2.85 * columns, 2.5 * rows + .2), layout="constrained")
     FigureCanvasAgg(fig)
-    axes = fig.subplots(2, 4).ravel()
+    axes = fig.subplots(rows, columns).ravel()
+    if extra:
+        panels += tuple((f"{name}/epoch1", f"{METHOD_NAMES[name.lower()]} · 64 pairs", "loss", "Loss", "Update")
+                        for name in extra)
     for ax, (algorithm, title, metric, ylabel, xlabel) in zip(axes, panels):
-        for start, style in (starts[:1] if algorithm == "SFT" else starts):
+        modes = starts[:1] if algorithm == "SFT" else starts
+        if algorithm.endswith("/epoch1"):
+            modes = starts[1:]
+        for start, style in modes:
             file = model_dir / algorithm / f"{start}_train_log.json"
             history = [row for row in load_json(file) if "step" in row and metric in row]
             if not history:
@@ -344,12 +411,16 @@ def draw_matrix_training_curves(model_dir: Path, destination: Path) -> Path:
         ax.grid(axis="y", color="#E7EEF0")
         ax.set_axisbelow(True)
 
-    axes[-1].set_axis_off()
-    axes[-1].legend(handles=[Line2D([], [], linewidth=1.6, **style) for _, style in starts],
-                    loc="center", frameon=False)
+    for ax in axes[len(panels):]:
+        ax.set_axis_off()
+    legend = [Line2D([], [], linewidth=1.6, **style) for _, style in starts]
+    if len(axes) > len(panels):
+        axes[-1].legend(handles=legend, loc="center", frameon=False)
+    else:
+        fig.legend(handles=legend, loc="outside lower center", frameon=False, ncol=2)
     destination.mkdir(parents=True, exist_ok=True)
     filename = destination / "matrix_learning_curves.png"
-    fig.savefig(filename, dpi=160, metadata={"Description": "Training curves including SAC policy and Q losses."})
+    fig.savefig(filename, dpi=160, metadata={"Description": "Training curves by method and starting point."})
     return filename
 
 
@@ -364,7 +435,8 @@ def write_matrix_figures(model_dir: Path, evaluations: dict[str, dict] | None = 
             for figure in figures:
                 figure.replace(output / figure.name)
         return
-    stages = {label: method for label, method in STAGES.items() if label != "sac" or "SAC" in evaluations}
+    stages = {label: method for label, method in STAGES.items()
+              if method.name not in ("SAC", *PAIR_METHODS) or method.name in evaluations}
     stages["rlhf"] = Path("RLHF")
     dataset = model_dir.parent.name
     metric = "log_loss" if dataset == "human_preference" else "success_rate"
@@ -444,7 +516,7 @@ def dataset_readmes(
                 continue
         for result in paired.values():
             low, high = result["ci95"]
-            comparisons.append((model, result["candidate"].upper(), f"{result['delta'] * 100:+.2f}",
+            comparisons.append((model, METHOD_NAMES[result["candidate"]], f"{result['delta'] * 100:+.2f}",
                                 f"[{low * 100:+.2f}, {high * 100:+.2f}]"))
     scopes = {(split, count) for _, _, split, _, count in results}
     shared_split, shared_count = next(iter(scopes)) if len(scopes) == 1 else (None, None)

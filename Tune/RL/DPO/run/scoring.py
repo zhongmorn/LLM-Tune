@@ -13,7 +13,8 @@ from .core import masked_sequence_logps
 
 class ToolPairScorer:
     """Causal completion logp sums, with explicit prompt/EOS/padding boundaries."""
-    def __init__(self, model, tokenizer, config, cfg):
+    def __init__(self, model, tokenizer, config, cfg, *, average=False):
+        self.average = average
         self.model, self.tokenizer, self.config, self.cfg = model, tokenizer, config, cfg
         self.device = next(model.parameters()).device
         if tokenizer.eos_token_id is None or tokenizer.pad_token_id is None:
@@ -50,6 +51,8 @@ class ToolPairScorer:
         result = self.model(input_ids=ids[:, :-1], attention_mask=attention[:, :-1],
                             position_ids=positions[:, :-1], use_cache=False, **keep)
         scores = masked_sequence_logps(result.logits[:, -answer_width:], ids[:, -answer_width:], valid)
+        if self.average:
+            scores = scores / valid.sum(dim=-1)
         return scores[:len(pairs)], scores[len(pairs):]
 
 
